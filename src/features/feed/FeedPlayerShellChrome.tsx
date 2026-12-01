@@ -45,7 +45,7 @@ type Props = {
   paused: boolean;
   duration: number;
   rate: number;
-  setRate: Dispatch<SetStateAction<number>>;
+  setRate: (rate: number) => void;
   effRate: number;
   gestureCue: MobileGestureCue | null;
   lockedRate: number;
