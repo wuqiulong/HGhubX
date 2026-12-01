@@ -159,19 +159,24 @@ jobs:
           pnpm tauri android build --apk --split-per-abi --target $TARGETS
       - name: 签名 APK
         env:
+          # 优先使用仓库 Secret；未配置时回落到内置测试签名（仅用于非商店分发的测试包）。
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'hghubx-test' }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'HghubxTest!2026' }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'HghubxTest!2026' }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          if [ -z "${KEYSTORE_BASE64:-}" ]; then
-            echo "::error::缺少 ANDROID_KEY_BASE64 secret，无法签名"; exit 1
-          fi
           PREFIX="HGhubX"
           KS="$RUNNER_TEMP/release.keystore"
-          echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::warning::未配置 ANDROID_KEY_BASE64，改用临时生成的测试签名密钥（不可用于应用商店）"
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=HGhubX Test, OU=Dev, O=HGhubX, L=Local, ST=NA, C=CN"
+          else
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+          fi
           BT="$(ls "$ANDROID_SDK_ROOT/build-tools" | sort -V | tail -1)"
           APKSIGNER="$ANDROID_SDK_ROOT/build-tools/$BT/apksigner"
           mkdir -p artifacts
