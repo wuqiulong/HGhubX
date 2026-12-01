@@ -1,9 +1,9 @@
+import { useState } from "react";
 import { Button, SegmentedControl, Surface } from "../../shared/ui/ios/controls";
-import { Toggle } from "../../shared/ui/ui";
-import { IBoltF, IClock, IClose, IExpand } from "../../shared/ui/icons";
+import { Sheet, Toggle } from "../../shared/ui/ui";
+import { IBoltF, IChevR, IClock, IClose, IExpand } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
-
-const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+import { PLAYBACK_RATE_OPTIONS } from "../../shared/model/store";
 
 export function PlaybackSettingsPanel({ rate, onRate, preferHevc, onPreferHevc, portraitFit, onPortraitFit, onClose }: {
   rate: number;
@@ -14,6 +14,7 @@ export function PlaybackSettingsPanel({ rate, onRate, preferHevc, onPreferHevc, 
   onPortraitFit: (fit: "contain" | "cover") => void;
   onClose: () => void;
 }) {
+  const [rateOpen, setRateOpen] = useState(false);
   return <div className="playback-settings-sheet">
     <header className="playback-settings-header">
       <h2>{tr("播放设置")}</h2>
@@ -46,11 +47,29 @@ export function PlaybackSettingsPanel({ rate, onRate, preferHevc, onPreferHevc, 
             <div className="text-[14px] text-on">{tr("倍速")}</div>
             <div className="text-[12px] text-mut">{tr("立即应用到当前视频")}</div>
           </div>
-          <SegmentedControl className="playback-setting-rates" aria-label={tr("播放倍速")} activeIndex={RATES.indexOf(rate)}>
-            {RATES.map(value => <Button key={value} aria-pressed={rate === value} aria-label={tr("倍速 {0} 倍", value)} onClick={() => onRate(value)}>{value}×</Button>)}
-          </SegmentedControl>
+          <Button className="playback-setting-rate-picker" aria-haspopup="dialog" aria-expanded={rateOpen} aria-label={tr("播放倍速")}
+            onClick={() => setRateOpen(true)}>
+            <span className="tabular-nums">{rate === 1 ? tr("正常") : `${rate}x`}</span><IChevR size={14} />
+          </Button>
         </div>
       </Surface>
     </div>
+    <Sheet open={rateOpen} onClose={() => setRateOpen(false)} label={tr("播放速度")} z="playback-speed-overlay">
+      <div className="playback-speed-sheet">
+        <header className="playback-settings-header">
+          <h2>{tr("播放速度")}</h2>
+          <Button aria-label={tr("关闭")} className="ios-icon-button" onClick={() => setRateOpen(false)}><IClose size={18} /></Button>
+        </header>
+        <div className="playback-speed-grid">
+          {PLAYBACK_RATE_OPTIONS.map(value => (
+            <Button key={value} data-autofocus={value === rate && value !== 1 ? true : undefined}
+              aria-pressed={rate === value} onClick={() => { onRate(value); setRateOpen(false); }}
+              className={`playback-speed-option ${rate === value ? "is-active" : ""}`}>
+              {value === 1 ? tr("正常") : `${value}x`}
+            </Button>
+          ))}
+        </div>
+      </div>
+    </Sheet>
   </div>;
 }

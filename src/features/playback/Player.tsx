@@ -8,8 +8,9 @@ import PlaybackLock from "./PlaybackLock";
 import VideoSurface, { type VideoHandle } from "./VideoSurface";
 import { useInlinePlayerFullscreen } from "./useInlinePlayerFullscreen";
 import "../../styles/post-player.css";
-import { ICompress, IExpand, ILockF, IPauseF, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
+import { ICheck, ICompress, IExpand, ILockF, IPauseF, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
+import { PLAYBACK_RATE_OPTIONS, useStore } from "../../shared/model/store";
 
 type Props = {
   src: string;              // 原始 m3u8 地址
@@ -67,7 +68,10 @@ export default function Player({
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   useEffect(() => { setTime(0); setDuration(0); }, [src]);
-  const [rate, setRate] = useState(1);
+  const { playbackRate, setPlaybackRate } = useStore();
+  const rate = playbackRate;
+  const [speedOpen, setSpeedOpen] = useState(false);
+  const speedMenuRef = useRef<HTMLDivElement>(null);
   const [errMsg, setErrMsg] = useState<string>("");
   const [controlsLocked, setControlsLocked] = useState(false);
 
@@ -97,11 +101,27 @@ export default function Player({
     surfaceRef.current.retry();
   };
 
-  const cycleRate = () => {
-    const next = rate === 1 ? 1.25 : rate === 1.25 ? 1.5 : rate === 1.5 ? 2 : 1;
+  const pickRate = (next: number) => {
     surfaceRef.current?.rate(next);
-    setRate(next);
+    setPlaybackRate(next);
+    setSpeedOpen(false);
   };
+
+  useEffect(() => {
+    if (!speedOpen) return;
+    const outside = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest(".post-player-speed-slot")) setSpeedOpen(false);
+    };
+    const onEscape = (e: KeyboardEvent) => { if (e.key === "Escape") setSpeedOpen(false); };
+    const frame = requestAnimationFrame(() => speedMenuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')?.focus());
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", onEscape, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", onEscape, true);
+    };
+  }, [speedOpen]);
 
   const pct = duration > 0 ? (seek.time / duration) * 100 : 0;
 
@@ -184,7 +204,28 @@ export default function Player({
                 <Button onClick={() => setControlsLocked(true)} aria-label={tr("锁定播放控制")} title={tr("锁定播放控制")} aria-pressed={false} className="pressable">
                   <ILockF size={16} />
                 </Button>
-                <Button onClick={cycleRate} aria-label={tr("播放速度 {0} 倍", rate)} className="text-[12px] font-bold text-white/85 pressable tabular-nums">{rate}x</Button>
+                <div className="post-player-speed-slot">
+                  <Button onClick={() => setSpeedOpen(v => !v)} aria-label={tr("播放速度 {0} 倍", rate)} aria-haspopup="menu" aria-expanded={speedOpen}
+                    className="text-[12px] font-bold text-white/85 pressable tabular-nums">{rate}x</Button>
+                  {speedOpen && (
+                    <div ref={speedMenuRef} className="player-speed-menu post-player-speed-menu" role="menu" aria-label={tr("播放速度")} onKeyDown={event => {
+                      const entries = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+                      const index = entries.indexOf(document.activeElement as HTMLButtonElement);
+                      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+                      event.preventDefault(); event.stopPropagation();
+                      const next = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1
+                        : (index + (event.key === "ArrowDown" ? 1 : -1) + entries.length) % entries.length;
+                      entries[next]?.focus();
+                    }}>
+                      <span className="player-menu-title">{tr("播放速度")}</span>
+                      {PLAYBACK_RATE_OPTIONS.map(value => (
+                        <Button key={value} role="menuitemradio" aria-checked={rate === value} onClick={() => pickRate(value)}>
+                          <span>{value === 1 ? tr("正常") : `${value}x`}</span>{rate === value && <ICheck size={14} />}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <Button onClick={toggleFull} aria-label={full ? tr("退出全屏") : tr("全屏")} aria-pressed={full} className="pressable">
                   {full ? <ICompress size={16} /> : <IExpand size={16} />}
                 </Button>

@@ -33,6 +33,8 @@
 .post-player-time { flex:none; white-space:nowrap; font-size:11px; font-variant-numeric:tabular-nums; }
 .post-player[data-scrubbing=true] .post-player-time { color:#fff; font-weight:700; }
 .post-player-actions { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.post-player-speed-slot { position:relative; flex:none; }
+.post-player-speed-menu { left:auto; right:0; transform:none; z-index:20; }
 .post-player-actions>.ios-button {
   display:flex; align-items:center; justify-content:center; flex:none;
   width:44px; height:44px; min-width:44px; min-height:44px;

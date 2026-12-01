@@ -159,10 +159,15 @@ try {
   await fullscreenTime.waitFor();
   assert.match(await fullscreenTime.innerText(), /^00:00 \/ 02:00$/);
   assert.equal(await page.locator(".mobile-fs-duration").count(), 0);
-  const fullscreenSpeed = page.locator(".mobile-fs-controls [aria-label^='切换倍速']");
+  const fullscreenSpeed = page.locator(".mobile-fs-controls [aria-label^='播放速度']");
   await fullscreenSpeed.click();
-  assert.equal(await probe("rate"), 1.25);
+  const speedSheet = page.getByRole("dialog", { name: "播放速度", exact: true });
+  await speedSheet.waitFor();
+  await speedSheet.locator(".playback-speed-option").nth(0).click();
+  await speedSheet.waitFor({ state: "detached" });
+  assert.equal(await probe("rate"), 0.5);
   assert.equal(await page.getByRole("button", { name: "解除倍速锁定", exact: true }).count(), 0);
+  await page.evaluate(() => window.homeControlsProbe.setRate(1));
   await page.evaluate(() => {
     window.homeControlsProbe.setClean(true);
     window.homeControlsProbe.setFsIdle(true);
@@ -217,7 +222,11 @@ try {
   await hdToggle.click();
   assert.equal(await probe("preferHevc"), false);
   assert.equal(await page.locator(".feed-current-quality").innerText(), "SD");
-  await page.getByRole("button", { name: "倍速 1.5 倍", exact: true }).click();
+  await page.getByRole("button", { name: "播放倍速", exact: true }).click();
+  const rateSheet = page.getByRole("dialog", { name: "播放速度", exact: true });
+  await rateSheet.waitFor();
+  await rateSheet.locator(".playback-speed-option").filter({ hasText: /^1.5x$/ }).click();
+  await rateSheet.waitFor({ state: "detached" });
   assert.equal(await probe("rate"), 1.5);
   await page.getByRole("button", { name: "铺满", exact: true }).click();
   assert.equal(await probe("portraitFit"), "cover");
@@ -260,12 +269,23 @@ try {
   assert.ok(drawer && drawer.x > 400 && drawer.width <= 381 && Math.abs(drawer.height - 390) < 2);
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(output, "home-settings-landscape.png") });
-  const landscapeRates = await page.locator(".playback-setting-rates .ios-segmented-items>.ios-button").evaluateAll(buttons => buttons.map(button => {
-    const rect = button.getBoundingClientRect();
-    return { label: button.getAttribute("aria-label"), bottom: rect.bottom };
-  }));
-  assert.equal(landscapeRates.length, 6);
-  assert.ok(landscapeRates.every(rate => rate.bottom <= 390));
+  await page.getByRole("button", { name: "播放倍速", exact: true }).click();
+  const landscapeRateSheet = page.getByRole("dialog", { name: "播放速度", exact: true });
+  await landscapeRateSheet.waitFor();
+  const landscapeRates = await landscapeRateSheet.locator(".playback-speed-option").evaluateAll(buttons => buttons.map(button => button.innerText));
+  assert.equal(landscapeRates.length, 19);
+  assert.equal(landscapeRates[0], "0.5x");
+  assert.equal(landscapeRates[landscapeRates.length - 1], "10x");
+  const landscapeGrid = await landscapeRateSheet.locator(".playback-speed-grid").evaluate(grid => {
+    const rect = grid.getBoundingClientRect();
+    return { bottom: rect.bottom, scrollable: grid.scrollHeight > grid.clientHeight };
+  });
+  assert.ok(landscapeGrid.bottom <= 390 && landscapeGrid.scrollable, "the speed grid scrolls inside the landscape drawer");
+  await landscapeRateSheet.locator(".playback-speed-option").filter({ hasText: /^10x$/ }).click();
+  await landscapeRateSheet.waitFor({ state: "detached" });
+  assert.equal(await probe("rate"), 10);
+  const landscapeSpeedLabel = await page.getByRole("button", { name: "播放倍速", exact: true }).innerText();
+  assert.equal(landscapeSpeedLabel, "10x");
   await page.getByRole("button", { name: "关闭播放设置" }).click();
   console.log("✓ landscape keeps social actions in one column and opens playback settings as a right drawer");
 

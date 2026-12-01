@@ -106,6 +106,8 @@ type Persist = GuestData & {
   searchHist: string[];
   /** 上下划切集：多集视频上下滑就换集，而不是换下一部 */
   swipeEp: boolean;
+  /** 全局播放倍速：新视频与当前视频都沿用它（1 = 正常） */
+  playbackRate: number;
   /** 优先高清：有 HEVC 就用 HEVC，播不了自动回退标准 */
   preferHevc: boolean;
   /** App-level volume leveling: compress peaks and use slow AGC to level sources. */
@@ -134,7 +136,7 @@ type Persist = GuestData & {
 const LS = STORAGE_KEYS.app;
 const DEFAULTS: Persist = {
   likes: [], favs: [], history: [], follows: [],
-  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
+  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, playbackRate: 1, preferHevc: true,
   balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
   skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false,
@@ -143,6 +145,26 @@ const DEFAULTS: Persist = {
 function clampSkipSecs(raw: unknown): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.min(600, Math.round(n)) : 0;
+}
+
+export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75, 4] as const;
+export const MAX_PLAYBACK_RATE = 10;
+
+/** 选择器中展示的全部档位：0.5–4x 用预设，往上每 0.5 递增到 10x。 */
+export const PLAYBACK_RATE_OPTIONS: readonly number[] = [
+  ...PLAYBACK_RATES,
+  ...Array.from({ length: (MAX_PLAYBACK_RATE - PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) * 2 }, (_, i) => PLAYBACK_RATES[PLAYBACK_RATES.length - 1] + (i + 1) / 2),
+];
+
+/** Rates go up to 10x in 0.5 steps; downspeed keeps the fine-grained presets. */
+export function normalizePlaybackRate(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 1;
+  const rate = Math.round(Math.min(MAX_PLAYBACK_RATE, Math.max(PLAYBACK_RATES[0], n)) * 100) / 100;
+  if (rate <= PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) {
+    return PLAYBACK_RATES.some(value => Math.abs(value - rate) < .001) ? rate : 1;
+  }
+  return Math.round(Math.min(MAX_PLAYBACK_RATE, Math.max(PLAYBACK_RATES[PLAYBACK_RATES.length - 1], rate)) * 2) / 2;
 }
 
 function normalizeIdleControlsTransparency(raw: unknown): number {
@@ -203,6 +225,7 @@ function loadPersist(): Persist {
     const fsIdleSecs = [0, 3, 5, 10].includes(p.fsIdleSecs) ? p.fsIdleSecs : DEFAULTS.fsIdleSecs;
     const startupTab: Tab = (["home", "search", "category", "profile"] as Tab[]).includes(p.startupTab) ? p.startupTab : "home";
     const ambientGlow = p.ambientGlow !== false;
+    const playbackRate = normalizePlaybackRate(p.playbackRate);
     const balanceVolume = p.balanceVolume === true;
     const enhanceMode = normalizeEnhanceMode(p.enhanceMode) ?? "off";
     const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
@@ -211,7 +234,7 @@ function loadPersist(): Persist {
     const holdSlowEnabled = p.holdSlowEnabled === true;
     const oledGuard = p.oledGuard === true;
     const idleControlsTransparency = normalizeIdleControlsTransparency(p.idleControlsTransparency);
-    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, balanceVolume, fsIdleSecs, idleControlsTransparency, startupTab, ambientGlow, enhanceMode, enhanceStrength, skipIntroSecs, skipOutroSecs, holdSlowEnabled, oledGuard, history: normalizeHistory(p.history) };
+    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, playbackRate, balanceVolume, fsIdleSecs, idleControlsTransparency, startupTab, ambientGlow, enhanceMode, enhanceStrength, skipIntroSecs, skipOutroSecs, holdSlowEnabled, oledGuard, history: normalizeHistory(p.history) };
   } catch {
     return DEFAULTS;
   }
@@ -290,6 +313,8 @@ type Store = {
   muted: boolean; setMuted: (v: boolean | ((p: boolean) => boolean)) => void;
   muteOnStartup: boolean; setMuteOnStartup: (on: boolean) => void;
   swipeEp: boolean; setSwipeEp: (on: boolean) => void;
+  /** 全局播放倍速，所有视频共用并持久化到本机 */
+  playbackRate: number; setPlaybackRate: (rate: number) => void;
   preferHevc: boolean; setPreferHevc: (on: boolean) => void;
   balanceVolume: boolean; setBalanceVolume: (on: boolean) => void;
   fsIdleSecs: number; setFsIdleSecs: (s: number) => void;
@@ -873,6 +898,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSwipeEp = useCallback((on: boolean) => {
     setP((s) => ({ ...s, swipeEp: on }));
   }, []);
+  const setPlaybackRate = useCallback((rate: number) => {
+    setP((s) => ({ ...s, playbackRate: normalizePlaybackRate(rate) }));
+  }, []);
   const setPreferHevc = useCallback((on: boolean) => {
     setP((s) => ({ ...s, preferHevc: on }));
   }, []);
@@ -931,6 +959,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     muted: p.muted, setMuted, volume: p.volume, setVolume, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked,
     muteOnStartup: p.muteOnStartup, setMuteOnStartup,
     swipeEp: p.swipeEp, setSwipeEp,
+    playbackRate: p.playbackRate, setPlaybackRate,
     preferHevc: p.preferHevc, setPreferHevc,
     balanceVolume: p.balanceVolume, setBalanceVolume,
     fsIdleSecs: p.fsIdleSecs, setFsIdleSecs,
@@ -955,7 +984,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState,
   }), [theme, themePreference, setTheme, tab, setTab, stack, push, openRootPage, pop, user, loginOpen, logout,
     p, account, setIdleControlsTransparency,
-    setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setEnhanceMode, setEnhanceStrength, setSkipIntroSecs, setSkipOutroSecs, srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
+    setMuted, setMuteOnStartup, setSwipeEp, setPlaybackRate, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setEnhanceMode, setEnhanceStrength, setSkipIntroSecs, setSkipOutroSecs, srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     toast, lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

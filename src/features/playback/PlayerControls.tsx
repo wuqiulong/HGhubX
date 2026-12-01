@@ -6,6 +6,9 @@ import { ICheck, ICompress, IExpand, ILockF, INext, IPauseF, IPip, IPlayF, IThea
 import type { PlaybackClock } from "./playbackClock";
 import { registerOverlayBack } from "../../shared/lib/back";
 import { tr } from "../../shared/i18n";
+import { PLAYBACK_RATE_OPTIONS } from "../../shared/model/store";
+
+const formatSpeed = (rate: number) => `${Number.isInteger(rate) ? rate.toFixed(1) : rate}x`;
 
 type Props = {
   paused: boolean;
@@ -127,7 +130,7 @@ export default function PlayerControls({
         <div className="player-speed-slot">
           <Button className={`player-control player-speed ${rate !== 1 ? "is-on" : ""}`} aria-label={tr("倍速")} aria-haspopup="menu" aria-expanded={speedOpen}
             data-tooltip={tr("播放速度")} onClick={() => setSpeedOpen((v) => !v)}>
-            {Number.isInteger(rate) ? rate.toFixed(1) : rate}x
+            {formatSpeed(rate)}
           </Button>
           {speedOpen && (
             <div className="player-speed-menu" role="menu" aria-label={tr("播放速度")} onKeyDownCapture={event => {
@@ -147,12 +150,12 @@ export default function PlayerControls({
               }
             }}>
               <span className="player-menu-title">{tr("播放速度")}</span>
-              {[0.5, 0.75, 1, 1.25, 1.5, 2].map((v) => (
+              {PLAYBACK_RATE_OPTIONS.map((v) => (
                 <Button key={v} role="menuitemradio" aria-checked={rate === v} onClick={() => {
                   onRate(v); setSpeedOpen(false);
                   boxRef.current?.querySelector<HTMLButtonElement>('.player-speed')?.focus();
                 }}>
-                  <span>{v === 1 ? tr("正常") : `${v}x`}</span>{rate === v && <ICheck size={14} />}
+                  <span>{v === 1 ? tr("正常") : formatSpeed(v)}</span>{rate === v && <ICheck size={14} />}
                 </Button>
               ))}
             </div>

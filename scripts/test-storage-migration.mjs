@@ -16,7 +16,7 @@ const state = {
   muteOnStartup: false, swipeEp: false, preferHevc: true,
 };
 // Migration fills defaults for new fields (idle-hide seconds, startup tab, ambient glow, balance volume, picture enhancement, skip intro/outro): the old seed omits them and persistence must add them.
-const migrated = { ...state, balanceVolume: false, fsIdleSecs: 3, idleControlsTransparency: 60, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard", skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false };
+const migrated = { ...state, playbackRate: 1, balanceVolume: false, fsIdleSecs: 3, idleControlsTransparency: 60, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard", skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false };
 const oldData = {
   hghub_app_v1: JSON.stringify(state), hghub_swipe_ep_v2: "1", hghub_theme: "light",
 };
@@ -116,6 +116,23 @@ try {
     assert.equal(value.history[0].t, 0);
     await context.close();
     console.log("PASS: historical history format and the original one-time swipe upgrade still work");
+  }
+  {
+    const { context, page } = await open({ hghubx_app_v1: JSON.stringify({ ...migrated, playbackRate: 10 }), hghubx_swipe_ep_v2: "1" });
+    assert.equal((await snapshot(page)).playbackRate, 10);
+    await page.evaluate(() => window.storageMigrationFixture.setPlaybackRate(7.5));
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("hghubx_app_v1")).playbackRate === 7.5);
+    await page.reload();
+    await page.waitForFunction(() => window.storageMigrationFixture?.strictSecurityReady);
+    assert.equal((await snapshot(page)).playbackRate, 7.5);
+    await page.evaluate(() => window.storageMigrationFixture.setPlaybackRate(4.3));
+    assert.equal((await snapshot(page)).playbackRate, 4.5);
+    await page.evaluate(() => window.storageMigrationFixture.setPlaybackRate(6.3));
+    assert.equal((await snapshot(page)).playbackRate, 6.5);
+    await page.evaluate(() => window.storageMigrationFixture.setPlaybackRate(99));
+    assert.equal((await snapshot(page)).playbackRate, 10);
+    await context.close();
+    console.log("PASS: playback speed clamps to 10x, snaps to 0.5 steps and survives a restart");
   }
   for (const failure of ["write", "remove"]) {
     const { context, page } = await open(oldData, failure);

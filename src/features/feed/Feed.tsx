@@ -51,6 +51,7 @@ export default function Feed({
     isLiked, isFav, setLiked, setCollected, setFollowing, toggleFollowLocal, actionPending, accountScope,
     muted, setMuted, volume, setVolume, toast, addHistory, user,
     swipeEp, setSwipeEp, preferHevc, setPreferHevc, ambientGlow, capabilities,
+    playbackRate, setPlaybackRate,
   } = store;
   const isDesktop = !isMobile;
   const holdGuide = useMobileHoldGuide();
@@ -99,7 +100,7 @@ export default function Feed({
   const [vsize, setVsize] = useState({ key: "", scope: "", w: 0, h: 0 });
   const [paused, setPaused] = useState(false);
   const [controlsLocked, setControlsLocked] = useState(false);
-  const [rate, setRate] = useState(1);
+  const rate = playbackRate;
   const [waiting, setWaiting] = useState(false);
   const [err, setErr] = useState("");
   const [panel, setPanel] = useState<FeedPanel>(null);
@@ -718,7 +719,7 @@ export default function Feed({
           videoRef={videoRef} barRef={barRef} playbackClock={playbackClock}
           isDesktop={isDesktop} active={active} fs={fs} idle={chromeIdle} rotated={rotated} vpLandscape={vpLandscape}
           theater={theater} setTheater={setTheater} fullscreen={fullscreen} controlsLocked={controlsLocked}
-          paused={paused} duration={duration} rate={rate} setRate={setRate} effRate={effRate} gestureCue={cue} lockedRate={lockedRate} onUnlockSpeed={unlockSpeed}
+          paused={paused} duration={duration} rate={rate} setRate={setPlaybackRate} effRate={effRate} gestureCue={cue} lockedRate={lockedRate} onUnlockSpeed={unlockSpeed}
           muted={muted} setMuted={setMuted} volume={volume} setVolume={setVolume} swipeEp={swipeEp} setSwipeEp={setSwipeEp}
           preferHevc={preferHevc} setPreferHevc={setPreferHevc} portraitFit={portraitFit} setPortraitFit={setPortraitFit}
           playKey={playKey} curId={curId} curEp={curEp}

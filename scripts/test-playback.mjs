@@ -190,11 +190,14 @@ async function speedMenuKeyboardChecks(page, paused) {
   assert.equal(await page.locator(":focus").innerText(), "0.75x");
   await page.keyboard.press("End");
   await assertFocus('.player-speed-menu button:last-of-type');
+  assert.equal(await page.locator(":focus").innerText(), "10x");
   await page.keyboard.press("ArrowUp");
+  assert.equal(await page.locator(":focus").innerText(), "9.5x");
+  await page.keyboard.press("Home");
+  for (let step = 0; step < 4; step += 1) await page.keyboard.press("ArrowDown");
   assert.equal(await page.locator(":focus").innerText(), "1.5x");
-  await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Space");
-  await assertSelection(2);
+  await assertSelection(1.5);
 
   await open("Enter");
   await page.keyboard.press("Home");
@@ -1382,7 +1385,7 @@ async function explicitRecoveryCheck(page) {
       await page.locator(legacy ? ".post-player" : ".player-root").hover();
       if (legacy) {
         await page.getByRole("button", { name: "播放速度 1 倍", exact: true }).click();
-        await page.getByRole("button", { name: "播放速度 1.25 倍", exact: true }).click();
+        await page.getByRole("menuitemradio", { name: "1.5x", exact: true }).click();
       } else {
         await page.getByRole("button", { name: "倍速", exact: true }).click();
         await page.getByRole("menuitemradio", { name: "1.5x", exact: true }).click();

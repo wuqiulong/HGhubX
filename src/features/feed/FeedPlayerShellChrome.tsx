@@ -1,9 +1,9 @@
-import { lazy, Suspense, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react";
+import { lazy, Suspense, useState, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react";
 import { Button, SegmentedControl } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { fmtTime } from "../../shared/api/api";
 import type { Episode, Post, VideoCard } from "../../shared/api/types";
-import { useStore, type PageInput, type Toast } from "../../shared/model/store";
+import { PLAYBACK_RATE_OPTIONS, useStore, type PageInput, type Toast } from "../../shared/model/store";
 import { Sheet } from "../../shared/ui/ui";
 import { PlaybackProgress, PlaybackTime, PlayerControls, type PlaybackClock, type VideoHandle } from "../playback";
 import type { FeedMeta } from "./useFeedActions";
@@ -107,6 +107,7 @@ export function FeedPlayerShellChrome({
   onFollow, openTag, openTagMenu, closePanels, pushPage, toast,
 }: Omit<Props, "clean">) {
   const { capabilities } = useStore();
+  const [speedSheetOpen, setSpeedSheetOpen] = useState(false);
   const playbackDisabled = kind === "video" && !hasPlaybackCapability(capabilities);
   const liveMeta = { ...meta, like: likeCount, collect: collectCount };
   const landscapeStage = rotated || vpLandscape;
@@ -256,17 +257,31 @@ export function FeedPlayerShellChrome({
                   <IList size={15} /><span>{tr("选集")}</span>
                 </Button>
               )}
-              <Button
-                aria-label={tr("切换倍速，当前 {0} 倍", effRate)}
-                onClick={() => {
-                  onUnlockSpeed();
-                  const seq = [1, 1.25, 1.5, 2];
-                  const i = seq.indexOf(rate);
-                  setRate(seq[(i + 1) % seq.length]);
-                }}
-                className={`mobile-fs-pill shrink-0 flex items-center gap-1 px-3 h-9 rounded-full text-[13px] font-bold pressable ${effRate !== 1 ? "bg-white text-[#191919]" : "hg-chip hg-ink-2"}`}>
-                <IBoltF size={12} />{effRate}x
-              </Button>
+              <div className="mobile-fs-speed-slot">
+                <Button
+                  aria-label={tr("播放速度，当前 {0} 倍", effRate)} aria-haspopup="dialog" aria-expanded={speedSheetOpen}
+                  onClick={() => { setSpeedSheetOpen(v => !v); }}
+                  className={`mobile-fs-pill shrink-0 flex items-center gap-1 px-3 h-9 rounded-full text-[13px] font-bold pressable ${effRate !== 1 ? "bg-white text-[#191919]" : "hg-chip hg-ink-2"}`}>
+                  <IBoltF size={12} />{effRate}x
+                </Button>
+                <Sheet open={speedSheetOpen} onClose={() => setSpeedSheetOpen(false)} label={tr("播放速度")} z="playback-speed-overlay">
+                  <div className="playback-speed-sheet">
+                    <header className="playback-settings-header">
+                      <h2>{tr("播放速度")}</h2>
+                      <Button aria-label={tr("关闭")} className="ios-icon-button" onClick={() => setSpeedSheetOpen(false)}><IClose size={18} /></Button>
+                    </header>
+                    <div className="playback-speed-grid">
+                      {PLAYBACK_RATE_OPTIONS.map(value => (
+                        <Button key={value} data-autofocus={value === rate && rate !== 1 ? true : undefined}
+                          aria-pressed={rate === value} onClick={() => { onUnlockSpeed(); setRate(value); setSpeedSheetOpen(false); }}
+                          className={`playback-speed-option ${rate === value ? "is-active" : ""}`}>
+                          {value === 1 ? tr("正常") : `${value}x`}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </Sheet>
+              </div>
               <Button onClick={exitFs} aria-label={tr("退出全屏")}
                 className="mobile-fs-exit mobile-fs-btn hg-chip shrink-0 w-9 h-9 rounded-full flex items-center justify-center pressable">
                 <ICompress size={17} />

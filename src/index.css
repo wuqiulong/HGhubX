@@ -353,6 +353,7 @@ input[type="range"].hg-range::-webkit-slider-thumb { -webkit-appearance: none; w
   width: 132px; padding: 6px; border-radius: 10px;
   background: rgba(37,42,49,.98); box-shadow: 0 12px 42px rgba(0,0,0,.5);
   display: flex; flex-direction: column; gap: 1px; animation: kf-scale-in .18s ease both;
+  max-height: min(420px, 70vh); overflow-y: auto; overscroll-behavior: contain;
 }
 .player-menu-title { font-size: 10px; color: #78828f; padding: 6px 8px 8px; }
 .player-speed-menu button {

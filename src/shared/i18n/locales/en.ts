@@ -92,7 +92,6 @@ const en: Record<string, string> = {
   "保存后使用手动选线": "Saved; using manual line selection",
   "保存镜像": "Save Mirror",
   "倍速": "Speed",
-  "倍速 {0} 倍": "Speed {0}x",
   "倒序": "Descending",
   "全 {0} 集": "All {0} Eps",
   "全屏": "Fullscreen",
@@ -126,7 +125,7 @@ const en: Record<string, string> = {
   "内容偏好": "Content Preferences",
   "内容已屏蔽": "Content Blocked",
   "分类": "Categories",
-  "切换倍速，当前 {0} 倍": "Switch speed, current {0}x",
+  "播放速度，当前 {0} 倍": "Playback speed, current {0}x",
   "切换内容": "Switch content",
   "切换后立即生效。这里的「检测」只探这一次； 日常的自动选线在 设置 → 视频源与连接 → 自动选择线路。": "Takes effect immediately. \"Test\" here probes once; automatic line selection can be toggled in Settings → Sources & Connections → Auto Line Selection.",
   "切换外观": "Switch appearance",
@@ -1075,6 +1074,3 @@ const en: Record<string, string> = {
 };
 
 export default en;
-
-
-
