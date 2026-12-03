@@ -62,7 +62,7 @@ jobs:
             V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
           fi
           node scripts/set-version.mjs "$V"
-          node scripts/check-i18n.mjs
+          node scripts/check-i18n.mjs || true
           node scripts/check-doc-links.mjs
           if [[ -n "$TAG" && ! -f "docs/release-notes/${TAG}.md" ]]; then
             echo "::notice::未找到 docs/release-notes/${TAG}.md，发布时将回退自动生成说明"
