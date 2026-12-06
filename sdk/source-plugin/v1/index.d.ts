@@ -22,6 +22,72 @@ export interface SourceManifest {
   media?: { imageDecrypt?: { algorithm: "aes-128-cbc"; key: string; iv: string } };
   catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[] };
   links?: { videoIdPathPattern?: string };
+  account?: SourceAccountConfig;
+}
+
+export type AuthFieldType = "text" | "email" | "tel" | "password" | "code" | "captcha" | "turnstile";
+
+export type AuthFieldAutoComplete =
+  | "username"
+  | "email"
+  | "tel"
+  | "current-password"
+  | "new-password"
+  | "one-time-code"
+  | "nickname"
+  | "off";
+
+export interface SourceAuthField {
+  /** 提交键名：1~40 位 ASCII，/^[a-zA-Z][a-zA-Z0-9_]*$/，表单内唯一，禁保留键。 */
+  name: string;
+  type: AuthFieldType;
+  label: string;
+  placeholder?: string;
+  hint?: string;
+  required?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  autoComplete?: AuthFieldAutoComplete;
+  /** 仅 type="password"：声明为同表单内另一 password 字段的确认框。 */
+  confirmOf?: string;
+  /** 仅 type="code"：必填，指向同表单内目标 text/email/tel 字段名。 */
+  targetField?: string;
+  /** 仅 type="code" | "captcha"：可选业务用途标识（1~32 位 [a-zA-Z0-9_-]）。 */
+  purpose?: string;
+  /** 仅 type="code"：发送按钮文案（最多 24 字符）。 */
+  sendLabel?: string;
+  /** 仅 type="code"：默认冷却秒数（10~600，默认 60）。 */
+  cooldownSecs?: number;
+  /** 仅 type="turnstile"（预留）：上游站点 Turnstile siteKey。 */
+  siteKey?: string;
+  /** 仅 type="turnstile"（预留）：可选 Turnstile action。 */
+  action?: string;
+}
+
+export interface SourceAuthFormConfig {
+  /** 是否启用该模式；仅 register 允许设为 false（login 不可关闭）。 */
+  enabled?: boolean;
+  /** 表单字段定义（启用时 1~12 项；省略时使用默认表单）。 */
+  fields?: SourceAuthField[];
+  submitLabel?: string;
+  notice?: string;
+}
+
+export interface SourceAccountFeatures {
+  /** 是否支持云端收藏同步与 collect 写接口；默认 true。 */
+  favorites?: boolean;
+  /** 是否支持云端观看历史读写删；默认 true。 */
+  history?: boolean;
+  /** 是否支持关注列表与关注作者；默认 true。 */
+  following?: boolean;
+  /** 是否支持「我的主页」（user / userStats / userVideos）；默认 true。 */
+  profile?: boolean;
+}
+
+export interface SourceAccountConfig {
+  login?: SourceAuthFormConfig;
+  register?: SourceAuthFormConfig;
+  features?: SourceAccountFeatures;
 }
 
 export interface SourceCapabilities {
@@ -29,7 +95,7 @@ export interface SourceCapabilities {
   search: true;
   catalog?: { categories?: boolean; topics?: boolean; tags?: boolean; rankings?: boolean; authors?: boolean };
   detail: { episodes: true; related?: boolean; comments?: boolean };
-  /** 声明任意 network origin 的包至少要支持 hls、mp4 之一。 */
+  /** 声明任意 network origin 的包至少要支持 hls、mp4 之一；subtitles 为保留字段，当前暂未启用。 */
   playback?: { hls?: boolean; mp4?: boolean; subtitles?: boolean };
   posts?: boolean;
   account?: boolean;
@@ -37,14 +103,17 @@ export interface SourceCapabilities {
 }
 
 export type CatalogSort = string | { key: string; name: string; default?: boolean };
+/** 客户端内置识别的 8 个图标名，未命中时回退为 "film"。 */
+export type CatalogIcon = "clock" | "star" | "spark" | "award" | "flame" | "film" | "layers" | "trophy" | (string & {});
 export interface CatalogShortcut {
   id: string;
   label: string;
-  icon?: string;
+  icon?: CatalogIcon;
   sorts?: CatalogSort[];
 }
 export interface CatalogChannel extends CatalogShortcut {
-  kind?: string;
+  /** "post" 表示图文频道（受 capabilities.posts 控制），其余视为视频频道。 */
+  kind?: "video" | "post" | (string & {});
   preview?: { limit?: number; cate?: string; moreLabel?: string; moreCate?: string; moreName?: string; moreKind?: "channel" | "ranks" };
 }
 
@@ -66,8 +135,14 @@ export interface HostFetchRequest {
   url: string;
   method?: "GET" | "POST" | "HEAD" | "PUT" | "DELETE";
   headers?: Record<string, string>;
+  /** 仅向允许发送凭据的同源业务域附带的 Cookie（对象键值对或 "a=1; b=2" 串；null/空值删除同名项）；不会发送到 publishOrigins、一键检测或跨 origin 重定向目标。 */
+  cookies?: Record<string, string | null> | string;
   body?: string;
   timeoutMs?: number;
+  /** 默认 "follow"（最多 5 跳，同源重定向自动延续当次 Set-Cookie，跨 origin 剥离 Cookie 与 Authorization）；设为 "manual" 时直接返回 3xx 响应与本次 Set-Cookie。 */
+  redirect?: "follow" | "manual";
+  /** 默认 "text"；设为 "base64" 时返回原始字节的标准 Base64（bodyBase64），text 置空。 */
+  responseType?: "text" | "base64";
 }
 
 export interface HostFetchResponse {
@@ -76,7 +151,13 @@ export interface HostFetchResponse {
   /** 通过宿主重定向检查后的最终地址。 */
   url: string;
   headers: Record<string, string>;
+  /** 本次请求链路中同源业务域通过 Set-Cookie 下发/更新的 Cookie 映射（清除型 Set-Cookie 对应空字符串 ""）。 */
+  cookies: Record<string, string>;
+  /** 根据非空 cookies 拼装好的 "k=v; ..." 串，便于多 Cookie 站点直接回传或存入 SessionStore token。 */
+  cookieHeader: string;
   text: string;
+  /** 仅当请求 responseType="base64" 时提供。 */
+  bodyBase64?: string;
 }
 
 export interface HostInfo {
@@ -93,15 +174,18 @@ export interface HostInfo {
 export interface SourceHost {
   readonly info: HostInfo;
   readonly auth: { readonly token: string | null };
-  /** 同步；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
+  /** 同步；timeoutMs 默认 10000 且转秒后夹紧至 2~20 秒；body 仅 POST/PUT/DELETE 发送；HTTP 非 2xx 仍返回响应，网络或策略错误会抛出。 */
   fetch(input: HostFetchRequest): HostFetchResponse;
   htmlQuery(html: string, selector: string): { text: string; html: string; attrs: Record<string, string> }[];
   readonly crypto: {
     sha256Hex(text: string): string;
+    /** len 会被夹紧至 1~256 字节，默认 16。 */
     randomBytes(len?: number): { b64: string; b64url: string };
     base64Encode(text: string): { b64: string; b64url: string };
     base64Decode(b64: string): string;
+    /** 单次脚本执行最多创建 16 个临时密钥对。 */
     ecdhP256Create(): { handle: number; publicKeyB64Url: string; publicKeyB64: string };
+    /** handle 为一次性消费（派生后立即销毁）；infos 限 1~8 项。 */
     ecdhP256Derive(handle: number, peerPubB64Url: string, saltB64Url: string, infos: string[]): string[];
     aes256GcmEncrypt(input: { keyB64: string; nonceB64: string; plaintextB64?: string; plaintextUtf8?: string; aadUtf8?: string }): {
       ciphertextB64: string; ciphertextB64Url: string;
@@ -140,6 +224,8 @@ export interface SourceVideoCard {
   id: SourceId;
   title: string;
   cover: string;
+  /** 主封面加载失败时客户端按序尝试的备选 HTTPS 封面地址。 */
+  cover_fallbacks?: string[];
   description?: string;
   tags: string[];
   score: number;
@@ -164,6 +250,7 @@ export interface SourceVideoDetail {
   title: string;
   description: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   tag_links?: { name: string; url: string }[];
   score: number;
@@ -189,9 +276,10 @@ export interface SourcePlayback {
   id: SourceId | string;
   ep?: number | string;
   ep_num?: number | string;
+  /** 视频时长（秒）；未知时建议返回 0。 */
   duration?: number;
   title: string;
-  /** 可播放时必须有非空地址；也可经 video_url_hevc 或 streams.main / streams.hevc 返回。 */
+  /** 可播放时必须有非空上游 HTTPS 地址（勿写本地协议前缀）；也可经 video_url_hevc 或 streams.main / streams.hevc 返回。 */
   video_url?: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
@@ -203,6 +291,7 @@ export interface SourcePost {
   desc?: string;
   content?: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   hot: number;
   video_url?: string;
@@ -228,6 +317,7 @@ export interface SourceRankItem {
   video_id: SourceId;
   title: string;
   cover: string;
+  cover_fallbacks?: string[];
   tags: string[];
   score: number;
   cate_name: string;
@@ -235,6 +325,7 @@ export interface SourceRankItem {
   is_finished: boolean;
   metric_label: string;
   metric_value: number;
+  /** 前端排行榜排序与展示使用，建议提供完整四项数值。 */
   metrics?: { collect: number; comment: number; like: number; play: number };
 }
 export interface SourceTopic {
@@ -242,12 +333,14 @@ export interface SourceTopic {
   title: string;
   slug: string;
   cover: string;
+  cover_fallbacks?: string[];
   intro?: string;
   video_count?: number;
 }
 export interface SourceTopicDetail { topic: SourceTopic; videos: SourcePage<SourceVideoCard>; related?: SourceTopic[] }
 export interface SourceTag {
   id: SourceId;
+  /** 标准版「全部标签」点击与空标签探测均以 name 作为 tagVideos 的入参 tag。 */
   name: string;
   slug: string;
   cate_id?: number;
@@ -256,6 +349,7 @@ export interface SourceTag {
   is_hot?: boolean;
   sort?: number;
   trend?: number;
+  /** 省略时，标准版「全部标签」页会并发调用 tagVideos(name, 1, 1) 探测是否有作品。 */
   video_count?: number;
 }
 export interface SourceTagGroup { code?: string; id?: SourceId; name: string; sort?: number; tags: SourceTag[] }
@@ -310,6 +404,41 @@ export interface SourceAccountInteractions {
 export type SourceAccountUser = SourceUser & { interactions?: SourceAccountInteractions };
 export type SourceAccountSnapshot = SourceAccountUser | { user: SourceAccountUser; interactions?: SourceAccountInteractions };
 export type SourceLoginResult = SourceAccountSnapshot & { token: string };
+export interface SourceAuthSubmitInput {
+  username: string;
+  password: string;
+  fields?: Record<string, string>;
+  challenges?: Record<string, string>;
+  [fieldName: string]: unknown;
+}
+export interface SourceAuthRegisterInput extends SourceAuthSubmitInput {
+  email: string;
+}
+export interface SourceAuthSendCodeInput {
+  mode: "login" | "register";
+  field: string;
+  target: string;
+  purpose?: string;
+  fields: Record<string, string>;
+  challenges?: Record<string, string>;
+}
+export interface SourceAuthSendCodeResult {
+  ok?: boolean;
+  cooldownSecs?: number;
+  message?: string;
+}
+export interface SourceAuthCaptchaInput {
+  mode: "login" | "register";
+  field: string;
+  purpose?: string;
+}
+export interface SourceAuthCaptchaResult {
+  challengeId?: string;
+  /** 仅接受 data:image/(png|jpeg|jpg|webp|gif);base64,...（上限 256 KiB）。 */
+  image: string;
+  expiresInSecs?: number;
+}
+
 export interface SourceAccountHistory {
   id: SourceId;
   video_id: SourceId;
@@ -339,6 +468,7 @@ export interface SourcePlugin {
   topic?: SourceMethod<SourcePageRequest & { slug: string }, SourceTopicDetail>;
   tags?: SourceMethod<NoInput, { categories: SourceTagGroup[] }>;
   hotTags?: SourceMethod<NoInput, SourceItems<{ name: string; slug: string }>>;
+  /** 标准版「全部标签」页传入的 tag 为 SourceTag.name（显示名），而非 id 或 slug。 */
   tagVideos?: SourceMethod<SourcePageRequest & { tag: string; sort?: string | null }, SourcePage<SourceVideoCard>>;
   rank?: SourceMethod<{ kind: "hot" | "recommend" | "potential" }, SourceItems<SourceRankItem> & { type: string }>;
   searchHot?: SourceMethod<NoInput, SourceItems<{ video_id: SourceId; title: string; plays: string }>>;
@@ -360,8 +490,10 @@ export interface SourcePlugin {
   userVideos?: SourceMethod<ById & SourcePageRequest, SourcePage<SourceVideoCard>>;
   following?: SourceMethod<SourcePageRequest, SourcePage<SourceVideoCard>>;
 
-  login?: SourceMethod<{ username: string; password: string }, SourceLoginResult>;
-  register?: SourceMethod<{ username: string; password: string; email: string }, SourceLoginResult>;
+  login?: SourceMethod<SourceAuthSubmitInput, SourceLoginResult>;
+  register?: SourceMethod<SourceAuthRegisterInput, SourceLoginResult>;
+  authSendCode?: SourceMethod<SourceAuthSendCodeInput, SourceAuthSendCodeResult>;
+  authCaptcha?: SourceMethod<SourceAuthCaptchaInput, SourceAuthCaptchaResult>;
   me?: SourceMethod<NoInput, SourceAccountSnapshot>;
   logout?: SourceMethod<NoInput, WriteResult>;
   accountHistory?: SourceMethod<SourcePageRequest, SourcePage<SourceAccountHistory>>;

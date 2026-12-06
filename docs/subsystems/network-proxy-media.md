@@ -19,28 +19,38 @@
   `host_http_request()`、`send_host_attempt()`、`run_crypto_op()`（`host.fetch` 与 `host.crypto`）。
 - 线路基准同步：[`src-tauri/src/net/line.rs`](../../src-tauri/src/net/line.rs) 的
   `base()`、`sync_base_for_source()`、`normalize_base()`。
-- 客户端与 DNS 固定：[`src-tauri/src/net/client.rs`](../../src-tauri/src/net/client.rs) 的
-  `build_client()`、`ProxyRoute`、`client_key()`、`client_for_dns()`、`prefers_public_dns()`、
-  `mark_public_dns()`、`CLIENTS`、`CLIENT_TTL`、`refresh_client()`、`RequestScope`、`request_scope()`、
-  `refresh_media_scope()`、`system_proxy_fingerprint()`、`get()`、`get_with_dns()`；
-  `reqwest` 精简启用 `rustls-tls`、`system-proxy`、`socks`、`gzip`、`json`（不含 `brotli`/`charset`）。
+- 客户端、连接池与 DNS 固定：[`src-tauri/src/net_pool.rs`](../../src-tauri/src/net_pool.rs) 的
+  `PoolKey`、`DnsPinCache`、`PinnedDnsResolver`、`get_or_create_pool()`、`ensure_host_pinned()`、
+  `ensure_proxy_caches_warm()`、`system_proxy_matcher()`、`system_proxy_route_info()`、
+  `gnome_proxy()`、`clear_all_pools()`、`clear_proxy_caches()`；
+  [`src-tauri/src/net/client.rs`](../../src-tauri/src/net/client.rs) 的
+  `build_client()`、`ProxyRoute`、`client_for_dns()`、`prefers_public_dns()`、
+  `mark_public_dns()`、`refresh_client()`、`refresh_client_if_transport_changed()`、`RequestScope`、
+  `request_scope()`、`refresh_media_scope()`、`system_proxy_fingerprint()`、`get_with_dns()`
+  （共享状态与代次定义于 [`src-tauri/src/net/mod.rs`](../../src-tauri/src/net/mod.rs)）；
+  `reqwest` 精简启用 `rustls-tls`、`system-proxy`、`socks`、`gzip`、`json`、`http2`（不含 `brotli`/`charset`）。
 - 代理配置：[`src-tauri/src/proxy.rs`](../../src-tauri/src/proxy.rs) 的 `Mode`、`Config`、
   `bind()`、`set()`、`normalize_proxy()`、`write_atomic()`；系统探测在
   [`src-tauri/src/net/proxy_env.rs`](../../src-tauri/src/net/proxy_env.rs) 的
-  `proxy_override()`、`system_explicit_proxy()`、`gnome_proxy()`、`windows_proxy_enabled()`、
-  `macos_proxy_enabled()`。
+  `proxy_override()`、`system_explicit_proxy()`、`gnome_proxy()`（委托 `net_pool.rs` 单飞 SWR
+  `gsettings list-recursively org.gnome.system.proxy`，非 GNOME 缺失 `gsettings` 时永久缓存 `NotFound`）、
+  `windows_proxy_enabled()`、`macos_proxy_enabled()`（设置页 `proxy_state` 与诊断 `diagnose` 经 `spawn_blocking`
+  在后台线程池执行 `scutil --proxy`/系统代理探测，保持 `env_proxy` 与 `system_proxy` 语义分离）。
 - 公网 DNS 回退：[`src-tauri/src/media_dns.rs`](../../src-tauri/src/media_dns.rs) 的 `HOST`、
   `BOOTSTRAP`、`resolve()`、`answers()`、`eligible()`、`Routes`。
 - 地址策略：[`src-tauri/src/network_policy.rs`](../../src-tauri/src/network_policy.rs) 的
   `strict_security()`、`parse_target()`、`parse_target_with_mode()`、`allowed_ip()`、
   `resolve_target()`、`redirect_target()`。
 - 媒体入口与整形：[`src-tauri/src/media/mod.rs`](../../src-tauri/src/media/mod.rs) 的
-  `LOCAL_ORIGIN`、`handle()`、`clear_caches()`；
+  `LOCAL_ORIGIN`、`handle()`、`handle_body()`、`clear_caches()`；
   [`hls.rs`](../../src-tauri/src/media/hls.rs) 的 `load_playlist()`、`rewrite_playlist()`；
-  [`image.rs`](../../src-tauri/src/media/image.rs) 的 `load_image()`；
+  [`image.rs`](../../src-tauri/src/media/image.rs) 的 `load_image()`（`IMG_FETCH_SEM` 限制 6 路并发上游拉取/解密）；
   [`segment.rs`](../../src-tauri/src/media/segment.rs) 的 `load_segment()`、`load_segment_raw()`；
   [`response.rs`](../../src-tauri/src/media/response.rs) 的 `respond()`、`apply_byte_range()`、
   `segment_response()`；
+  直通媒体分段透传与零拷贝缓存切片：[`src-tauri/src/media_range.rs`](../../src-tauri/src/media_range.rs) 的 `MediaBody`、`respond_body()`、`serve_cached_body()`、`serve_segment()`；
+  内存缓存 O(1) LRU 淘汰：[`src-tauri/src/cache.rs`](../../src-tauri/src/cache.rs) 的 `LruCache`（双向链表槽位数组）；
+  跨源媒体 Referer 回退：[`src-tauri/src/media_referer.rs`](../../src-tauri/src/media_referer.rs) 的 `get_with_fallback()`、`initial_referer()`、`can_retry_without_referer()`、`remember_no_referer()`、`forget_no_referer()`、`clear()`；
   HLS 并发预读：[`src-tauri/src/media_prefetch.rs`](../../src-tauri/src/media_prefetch.rs) 的
   `on_playlist()`、`on_segment_access()`、`clear()`。
 - 诊断、脱敏与错误层：[`src-tauri/src/net_diag.rs`](../../src-tauri/src/net_diag.rs) 的
@@ -48,55 +58,80 @@
   [`src-tauri/src/net/redact.rs`](../../src-tauri/src/net/redact.rs) 的
   `redact_proxy()`、`is_proxy_error()`、`heal_client()`、`err_text()`、
   `redact_error_proxy_auth()`；
+  [`src-tauri/src/logging.rs`](../../src-tauri/src/logging.rs) 的
+  `bind()`、`install_panic_hook()`、`sanitize_panic_payload()`、`format_panic_record()`；
+  无 panic 毒锁恢复辅助函数位于 [`src-tauri/src/media/mod.rs`](../../src-tauri/src/media/mod.rs) 与 [`src-tauri/src/session.rs`](../../src-tauri/src/session.rs) 的 `lock()`；
   前端统一错误归一化 [`src/shared/api/errorFormat.ts`](../../src/shared/api/errorFormat.ts)
-  （`classifyApiError()`、`formatErrorWithCode()`、`formatSourceImportError()`、`sanitizeErrorForLog()`）与
+  （`classifyApiError()`、`formatApiErrorReason()`、`formatDiagnosticError()`、`formatErrorWithCode()`、`formatSourceImportError()`、`formatUserError()`、`sanitizeErrorForLog()`）与
   [`src/shared/api/api.ts`](../../src/shared/api/api.ts) 的 `call()`/`READ_ONLY`。
 
 ## 主运行时路径
 
 1. 业务接口由各模块经 `Api::source_call()` / `account_source_call()` 委托给 QuickJS 视频源插件；
-   插件通过 `host.fetch()`（即 `host_http_request()`）发起 HTTPS 请求，复用 `net::client_for_dns()`
-   （共享 `CLIENTS` 180 秒 HTTP/2 连接池与固定 DNS 缓存，按同一代理/严格模式/重定向守卫运行），并强制校验目标与重定向
+   插件通过 `host.fetch()`（即 `host_http_request_raw()`/`host_http_request()`）发起 HTTPS 请求，复用 `net::client_for_dns()`
+   （经 `net_pool.rs` 共享连接池与 `PinnedDnsResolver` 固定 DNS 缓存，按同一代理/严格模式/重定向守卫运行），并强制校验目标与重定向
    origin 属于 `manifest.network` 白名单、过滤 `Cookie`/`Host` 等受限头、限制响应体积 2 MB。直连无代理且遇
    `media_dns::eligible()` 错误（含 `InvalidContentType` 明文响应、超时、DNS 失败；非幂等写请求仅在连接/TLS 握手
    尚未发出 HTTP 请求前重试）时自动切换至 AliDNS DoH 回退并在 `MEDIA_DNS_ROUTES` 记忆成功路由。
    `source/runtime.rs` 将插件抛出的 `"401"` / `status: 401` / `"HTTP 401..."` 统一规范为 `"401"`，其余 `"HTTP <nnn>..."`
    原样透传以供前端识别 403 并触发自动切线；同时在 `HOST_SHIM_JS` 标记宿主网络/桥接错误（`__isHostError` → `__hostError`）
    并与脚本自身异常（`__sourceError`）分离返回，剥离 QuickJS 内部 `eval_script` 堆栈。前端 `api.ts` 的 `call()` 统一经
-   `classifyApiError()` 归类，界面只展示「简明中文原因 + 统一代号」（`NET_TIMEOUT`/`NET_DNS`/`NET_PROXY`/`NET_TLS`/
+   `classifyApiError()` 归类并在抛出的错误对象上附带 `code`、`reasonCode` 与 `networkish`（直调 `invoke()` 路径与 JSON 错误字段经 `formatUserError()` / `trDynamic()` 归一化），界面按当前语言展示「本地化原因 + 统一代号」（`NET_TIMEOUT`/`NET_DNS`/`NET_PROXY`/`NET_TLS`/
    `NET_CONN`/`NET_REDIRECT`/`HTTP_*`/`SEC_POLICY`/`SRC_TIMEOUT`/`SRC_PARSE`/`SRC_UNSUPPORTED`/`SRC_RUNTIME`，
-   保留精确 `"401"` 与业务侧明确中文提示），诊断日志记录结构化 `code` 与去 URL 摘要，且只读重试名单 `READ_ONLY` 包含
+   保留精确 `"401"` 与经 `trDynamic()` 解码的语义键/`@@i18n:` 业务提示；其中 `classifyApiError()` 先剥离 JS 堆栈与 URL，优先匹配结构化错误码（`SEC_POLICY_*`、`NET_REDIRECT_*`、`NET_TIMEOUT`、`NET_DNS_*`、`SRC_TIMEOUT`、`SRC_UNSUPPORTED`、`SRC_PARSE_*`、`SOURCE_IMPORT_*`、`UPDATE_STALE_RELEASE`、`DOWNLOAD_CANCELED`）与语义键/`@@i18n:` 信封，再按
+   `CROSS_ORIGIN_REDIRECT_RE` → `SEC_POLICY_RE` → `REDIRECT_FAIL_RE` → 传输层与第三方插件兼容正则的顺序匹配（同时导出单源
+   `reasonCode` 与 `formatApiErrorReason()`），防止 URL 中的 `proxy`/`timeout`/`dns`/`ssl` 字样劫持归类，
+   `NET_REDIRECT_CROSS_ORIGIN`/`重定向目标不在 manifest.network 白名单内` 明确归类为 `NET_REDIRECT` 并提示外部域名跳转/失效风险，不混淆为 `SEC_POLICY`），诊断日志记录结构化 `code` 与去 URL 摘要（`sanitizeErrorForLog()` 同步将 `@@i18n:`/`@@i18n_join:` 压缩为可读 ASCII 摘要），网络诊断报告 [`src/shared/diagnostics/netDiagReport.ts`](../../src/shared/diagnostics/netDiagReport.ts) 全量多语言化并通过 `trDynamic()`/`formatDiagnosticError()` 渲染后端字段，且只读重试名单 `READ_ONLY` 包含
    `api_account_history`。
 2. `with_retry()` 只对逻辑 GET、无 body 的请求重试，最多 3 次；408/425/429/5xx、超时/连接类
    错误可重试，401、404、403、地址策略拒绝和重定向错误一次即终止。重试前 `heal_client()` 会在
    3 秒节流内重建客户端，解决代理软件开关后的 tunnel error。
-3. `client_for_dns()` 先做 `parse_target()`，再按严格模式、主机、端口、公网 DNS 标志和
-   `ProxyRoute` 生成缓存键，并对同一键的并发建连通过 `CLIENT_BUILDING` 做单飞去重（避免 Key 与首片
-   对同一新 CDN 域名重复触发 DNS 解析）。系统代理匹配器与 GNOME `gsettings` 探针各缓存 10 秒并在
-   `refresh_client()` 时立即清空。直连严格模式下优先走系统 DNS（保障本机 FakeIP 毫秒返回），若 HTTPS
-   域名系统解析超过 900ms 未返回或快速失败，则并发竞速 AliDNS DoH，所有结果均经 `check_addresses_with_mode()`
-   完整校验后通过 `resolve_to_addrs()` 固定进客户端；有代理时跳过本地解析把域名交给代理。缓存 180 秒
-   （DoH 胜出时取 `min(180s, TTL)`），命中不延长 TTL，最多 64 项，配置/代理/安全模式变化会推进 generation 并清空。
+3. `client_for_dns()` 先做 `parse_target_with_mode()`，在 `Mode::System` 下经 `net_pool::ensure_proxy_caches_warm()`
+   对系统代理匹配器与 GNOME `gsettings` 探针做单飞 `spawn_blocking` 预热/stale-while-revalidate 后台刷新（10 秒 TTL，
+   `refresh_client()` 时立即失效），再按 `PoolKey(strict, public_dns, proxy_active, route_fingerprint, generation)`
+   复用于 `net_pool::CLIENT_POOL`（上限 32 槽 LRU）中按需单飞构建的共享 `reqwest::Client`：
+   `Mode::System` 下命中 `NO_PROXY` 的目标归入 `proxy_active=false` 池并强制 `.no_proxy()`，走代理的目标归入
+   `proxy_active=true` 池并向 `PinnedDnsResolver` 登记代理主机名供 hyper 解析代理域名（`socks4://`/`socks5://`
+   等本地解析目标域名的代理在严格模式下同样通过 `ensure_host_pinned()` 固定校验后的目标地址），未登记且未通过安全校验的直连目标主机一律 fail closed。
+   直连严格/公网 DNS 模式下，`ensure_host_pinned()` 按 `(PoolKey, host)` 单飞解析并把可放行地址（端口归零交由 hyper 按请求 URI 补齐）写入
+   128 项 LRU `DnsPinCache`：优先走系统 DNS（保障本机 FakeIP 毫秒返回），若 HTTPS 域名系统解析超过 900ms 未返回或快速失败，
+   则并发竞速 AliDNS DoH（复用按 `(route.fingerprint, generation)` 缓存的 `DOH_CLIENT` 并经 `check_addresses_with_mode()` 整体校验）。
+   系统 DNS 固定 TTL 为 180 秒，DoH 固定 TTL 钳制在 `30..=180` 秒且与共享 `reqwest::Client` 生命周期解耦——DNS 过期仅刷新该主机固定条目而不销毁热 HTTP/2/TLS 连接池；
+   `line_mirrors`、`line_probe`、`line_auto`、`line_try_main` 与 `lines::health()` 调用 `refresh_client_if_transport_changed()`，
+   仅在代理或严格模式指纹实际变化时才清空媒体 CDN 连接池；配置/代理/安全模式变化则推进 `CLIENT_GENERATION` 并清空全部池与缓存。
 4. `get_with_dns()` 关闭自动重定向，最多跟 5 跳。每一跳都重新检查 scheme、主机/IP、DNS 和固定地址；
    `redirect_target_with_mode()` 拒绝跨协议降级、认证信息和非法目标。
    排查兼容性时，`--no-strict` 会覆盖本次启动读取的安全模式；参数由
    [`network_policy.rs`](../../src-tauri/src/network_policy.rs) 解析，不在设置副标题里展示。
-5. 媒体下载统一走 `fetch_bytes()`：`get_with_dns()` 取字节，失败时按
-   `media_dns::eligible()` 判断是否切换公网 DNS。只对 HTTPS 域名、DNS/timeout/transport
-   类错误回退；403/404/503 或地址策略拒绝不回退。成功的公网 DNS 路由按 host 记住 30 秒。
-6. `media::handle()` 接受 `/img?u=`、`/hls?u=`、`/seg?u=`。当激活源通过 `manifest.media.imageDecrypt`
-   声明解密参数且响应字节不是已知图片魔数时，`/img` 使用该参数执行 AES-128-CBC 解密并校验图片魔数；
+5. 媒体下载统一走 `fetch_bytes()`：经 `media_referer::get_with_fallback()` 调用 `get_with_dns()` 取字节（在 `Content-Length` 与流式分块读取阶段均强制 64 MiB 上限，超限时立即终止且不重试，防异常大响应导致移动端 OOM），失败时按
+   `media_dns::eligible()` 判断是否切换公网 DNS。默认随请求发送 `Referer: {base()}/` 以兼容需防盗链校验的站点；
+   当跨源媒体请求带 `Referer` 返回 `403` 时（含经 `/seg` 的 `media_range` 分段透传），在既有总时限内自动去掉 `Referer` 重试一次并记录 `network.referer_fallback`，重试成功则按 `(base_origin, media_host)` 记忆 600 秒（上限 64 项，满时淘汰最早过期项，在 `refresh_client()`、`media::clear_caches()` 或后续免 `Referer` 请求返回 `403` 时失效）。公网 DNS 只对 HTTPS 域名、DNS/timeout/transport
+   类错误回退；403/404/503 或地址策略拒绝不回退。成功的公网 DNS 路由按 host 记住 300 秒（上限 64 项，满时淘汰最早过期项）。
+6. `media::handle()` / `media::handle_body()` 接受 `/img?u=`、`/hls?u=`、`/seg?u=`（并支持可选 `&preheat=1` 预热标记）；`media/mod.rs`、`media_range.rs`、`media_referer.rs`、`net/edge.rs` 与 `net/client.rs` 的诊断埋点均先经 `playback_log::enabled()` 短路，未开启日志时不分配 JSON 或资源哈希；开启日志时 `playback_log.rs` 复用持久化 `BufWriter<File>` 与跟踪字节偏移，在批次写入（`playback_log_write`）、开关切换、清空、导出与进程退出时刷盘，`playback_log_export_full` 读写在 `spawn_blocking` 中执行。当激活源通过 `manifest.media.imageDecrypt`
+   声明解密参数且响应字节不是已知图片魔数时，`/img` 在 `IMG_FETCH_SEM`（上限 6 并发）约束下执行上游拉取并在 `spawn_blocking` 中通过 `chunks_exact_mut(16)` 就地完成 AES-128-CBC 解密并校验图片魔数；
    明文 JPEG/PNG/GIF/WebP 直接透传；未声明解密参数且非图片魔数时直接报错，不在壳内内置默认密钥。
-   `/hls` 拉清单（以及 `/seg` 遇到嵌套子清单）时，在把 variant、key、init、part、media 等 URI 改写到本地
-   `LOCAL_ORIGIN`、移除可派生 URI 字段的同时，由 `media_prefetch::on_playlist()` 索引当前媒体清单并立刻后台并发
+   `/hls` 拉清单（以及 `/seg` 遇到嵌套子清单）时，`hls.rs` 与 `media_prefetch.rs` 每份清单仅解析一次基础 `Url`、预分配改写缓冲区并先检查 `"` 再扫描 `URI` 属性，在把 variant、key、init、part、media 等 URI 改写到本地
+   `LOCAL_ORIGIN`、移除可派生 URI 字段的同时，由 `media_prefetch::on_playlist()` 索引当前媒体清单并（仅活跃播放时）立刻后台并发
    预热首个非 `NONE` Key/Map 与前 2 个分片；当播放器通过 `/seg` 请求第 `N` 片时，`media_prefetch::on_segment_access()`
    立即后台并发滑窗预读 `N+1`、`N+2` 两片进入 `KEY_CACHE`/`SEG_CACHE`（调用无递归的 `load_segment_raw()`，复用
    `coalesce` 单飞去重、全局上限 3 路并发，按代次与 `request_scope` 取消过期队列，清缓存时同步清空）。
-7. `apply_byte_range()` 只处理单段 `bytes=`，支持 `start-end`、`start-`、`-suffix`；无效/多段
-   范围退回完整 200，越界返回 416。m3u8 永远完整返回，避免原生播放器的 0-1 字节探测把
-   `#EXTM3U` 截掉。Linux 的 loopback HTTP 还支持 HEAD，并只发送一份 `Content-Length`/CORS 头。
+   当前端下一集/下一视频预热（[`nextEpisodePreheat.ts`](../../src/features/playback/nextEpisodePreheat.ts)）携带 `&preheat=1` 请求 `/hls` 与 `/seg` 时，仍走完全相同的严格 SSRF/origin/媒体校验并写入 Rust 缓存，但仅索引清单、**不推进 `media_prefetch::EPOCH`**（不中断当前活跃播放的滑窗预读）；预热命中的二进制 `/seg` 资源在入缓存后直接返回空体 `204 No Content`（嵌套子清单仍返回改写后的 `200 OK`），省去 1–4 MiB IPC 拷贝。在 Apple 平台（`ios`、`macos`）上，[`src-tauri/src/lib.rs`](../../src-tauri/src/lib.rs) 中 `hg://` 异步协议处理器在 `tauri::async_runtime::spawn` 完成 `media::handle()` 后通过 `app.run_on_main_thread(...)` 把 `responder.respond(resp)` 派发回主线程执行，确保 `WKURLSchemeTask` 的 `didReceiveResponse`/`didReceiveData`/`didFinish` 回调与 WebKit 主线程 `webView:stopURLSchemeTask:` 严格串行，避免快速切滑取消请求时跨线程竞态导致 WKWebView 僵死。
+7. `/seg` 在 `media_range::serve_segment()` 中先做单次 `get_cached_segment()` 命中检查（命中直接走 `serve_cached_body()`，避免先判缓存再 `load_segment()` 的重复查表与加锁）；未命中且收到无条件单段 `Range`、路径非 `.m3u8`/`.m3u` 时，由
+   `try_range()` 沿用同一套严格目标校验、DNS 固定、最多 5 跳手动重定向、
+   DoH 回退与 22 秒总时限，向上游透传单次上限 2 MiB 的 `Range`（带 `Accept-Encoding: identity`）并校验
+   `Content-Range` 与响应体长度一致后直接返回 `206 Partial Content`（越界返回 `416`，
+   不把大 MP4 整包缓冲进内存）；若响应类型为 `mpegurl` 或首字节命中 `#EXTM3U`/BOM 前缀（含 `0-1` 探测），
+   立即回退 `load_segment()` 完整拉取并改写清单；若上游忽略 `Range` 返回 `200 OK`（限 64 MiB），
+   再由 `apply_byte_range()` 按请求切片。命中缓存的 `/seg` 与 `/img` 统一经 `serve_cached_body()` 返回 `MediaBody::Shared`：仅按请求字节区间切片（不先整块克隆 1–4 MiB 缓存），Linux 异步 `linux_http.rs` 与 iOS `ios_media_http.rs` 均采用 `tokio::net::TcpListener`、上限 64 的等待式并发信号量与 20 秒空闲超时 HTTP/1.1 keep-alive（逐请求重校验 Host/Origin/capability/路由、拒绝 `Transfer-Encoding` 与非零 `Content-Length`、始终仅发送一份权威 `Content-Length` 与 CORS 头），直接经 `handle_body()` 零拷贝写出回环套接字（`HEAD` 与 `204` 不写出响应体且 `204` 省略 `Content-Length`）。`apply_byte_range()` 与 `serve_cached_body()` 只处理单段 `bytes=`，支持 `start-end`、
+   `start-`、`-suffix`；无效/多段范围退回完整 200，越界返回 416。m3u8 永远完整返回，避免原生播放器的
+   0-1 字节探测把 `#EXTM3U` 截掉。
 8. `diagnose()` 用与真实请求相同的路径做 DNS → TCP → HTTP 探测，读取 Windows 注册表、
-   macOS `scutil`、Linux `gsettings` 和进程环境变量，输出 `verdict/summary/advice`。`heal_client()`、`verdict()` 与
+   macOS `scutil`、Linux `gsettings` 和进程环境变量，输出 `verdict/summary/advice`；HTTP 探测经
+   `diag_http_probe_with()` 复用 `client_for_dns()` 关闭自动重定向并逐跳检查最多 5 跳 `301|302|303|307|308` 的
+   `Location`（先过 `network_policy::redirect_target_with_mode()` 再校验 `is_allowed_diag_origin()`），只要任一跳指向
+   当前线路、当前源 `origins`/`publishOrigins`（`active_allowed_origins()`）与 `trusted_mirrors_snapshot()` 之外的域名，
+   即刻中止而不请求落地页，返回 `cross_origin_redirect`（仅记录 `redirected_origin` 与 `status`，不记录路径或查询参数），
+   同时捕获往返重定向（`A -> evil -> A`）与外域 403/超时，不再误报 `ok`。`heal_client()`、`verdict()` 与
    `proxy_probe_error()` 均识别 `InvalidContentType` / `corrupt message`（TLS 端口返回明文 HTTP），
    在有代理时提示核对本机 HTTP 代理协议勿误填 `https://`，直连时归类 `tls_fail` 并给出切 DNS/代理建议。`test_proxy()`
    通过 `probe_proxy_origin()` 对当前激活 origin 发起 `GET {origin}/`（尊重 `strict` 校验并跟进最多 5 跳
@@ -105,8 +140,8 @@
 
 ## 状态转换
 
-- 客户端缓存：未命中 → 解析并检查地址 → 构建 client → 写入 `(expires, client)`；
-  命中且未过期 → 复用；过期/配置变化 → 重新解析，不复用旧连接绕过新检查。
+- 客户端与 DNS 池：池未命中 → 单飞 `spawn_blocking` 构建共享 `reqwest::Client` 并挂载 `PinnedDnsResolver` → 写入 `CLIENT_POOL`（LRU 上限 32）；
+  主机固定 DNS 未命中或过期 → 单飞解析并校验地址 → 写入 `DnsPinCache`（LRU 上限 128，命中不延长 TTL）而不重建客户端；配置/代理/安全模式变化 → 推进 `CLIENT_GENERATION` 并清空全部连接池与固定表，不复用旧连接绕过新检查。
 - 媒体作用域：线路、严格模式、有效代理模式/地址或系统代理指纹变化 → `MEDIA_CONFIG_GENERATION`
   增加；只有 active 配置参与指纹，保存一个未启用的自定义地址不使媒体缓存失效。
 - 公网 DNS：首次失败且 eligible → 翻转 `public_dns` 重试；成功 → `Routes.remember(host)`；
@@ -130,9 +165,12 @@
 - 播放列表和分片缓存有上限；缓存键包含请求作用域（严格模式 + 媒体配置代次），旧配置的
   在途响应不能写进新作用域。
 - 失败读取不伪装成空数据：错误响应、HTML 落地页、缺少 `items/pagination` 都返回错误；
-  MacCMS 订阅适配器在返回非 JSON 网页或缺少 `list`/`class` 且业务 `code != 1` 时明确抛出错误（透传 `msg`），避免将禁搜/限流响应伪装为空列表，并对单 `url=` 包装地址把查询参数编码写入目标地址；媒体层 [`image.rs`](../../src-tauri/src/media/image.rs) 在加密分支前明确拒绝上游 2xx 空 body，对外返回 502/400，不返回 200 空 body。
+  MacCMS 订阅适配器在返回非 JSON 网页或缺少 `list`/`class` 且业务 `code != 1` 时明确抛出错误（透传 `msg`），避免将禁搜/限流响应伪装为空列表，并对单 `url=` 包装地址把查询参数编码写入目标地址；媒体层 [`image.rs`](../../src-tauri/src/media/image.rs) 在加密分支前明确拒绝上游 2xx 空 body，由 `media/mod.rs` 对外返回 `502`（`400` 仅用于缺少 `u=` 参数），不返回 200 空 body。
 - 日志不写 token、Cookie、代理认证、播放直链或查询参数；只记录固定操作名、主机/端口、
-  资源编号、状态、耗时和脱敏错误类别。
+  资源编号、状态、耗时和脱敏错误类别。[`src-tauri/src/net/redact.rs`](../../src-tauri/src/net/redact.rs) 的
+  `redact_proxy()` 在缺失或空 `host_str()` 时安全返回 `"[已配置，原始值已隐藏]"`（不 `.unwrap()`），
+  `redact_error_proxy_auth()` 通过括号感知 `scan_until()` 保留方括号 IPv6 主机并剥离 userinfo 与查询/片段参数。
+- 生产路径避免 `.unwrap()` 放大进程崩溃：[`src-tauri/src/media/`](../../src-tauri/src/media/mod.rs)（`hls.rs`、`image.rs`、`segment.rs`、`response.rs`）与 [`src-tauri/src/session.rs`](../../src-tauri/src/session.rs) 的共享 `Mutex` 统一通过 `lock()` 恢复毒锁（`unwrap_or_else(|e| e.into_inner())`），`response.rs` 的 `apply_byte_range()` 安全校验 `HeaderValue::from_str`、`lib.rs` 的 `origin denied` 响应改走 `media::respond()`；[`src-tauri/src/logging.rs`](../../src-tauri/src/logging.rs) 在进程启动最早期经 `install_panic_hook()` 接入 `std::panic::set_hook`，用 `redact_error_proxy_auth` 与密钥扫描器清洗 `[panic]` 载荷（含 URL 凭据、Authorization、Cookie、token/password/secret/key 键值及引号值，并按 UTF-8 字符边界截断至 ≤512 字节）后落盘 `debug.log`，同时通过线程局部 `HOLDING_DEBUG_LOCK`/`IN_PANIC_HOOK` 守卫防止写日志期间 panic 导致锁死或递归。
 
 ## 验证命令
 

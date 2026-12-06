@@ -3,37 +3,54 @@
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    #[cfg(target_os = "windows")]
     Nsis,
+    #[cfg(target_os = "macos")]
     App,
+    #[cfg(target_os = "linux")]
     Deb,
+    #[cfg(target_os = "linux")]
     Rpm,
 }
 
 impl Kind {
     pub(super) fn name(self) -> &'static str {
         match self {
+            #[cfg(target_os = "windows")]
             Self::Nsis => "nsis",
+            #[cfg(target_os = "macos")]
             Self::App => "app",
+            #[cfg(target_os = "linux")]
             Self::Deb => "deb",
+            #[cfg(target_os = "linux")]
             Self::Rpm => "rpm",
         }
     }
 
     pub(super) fn platform(self) -> &'static str {
         match self {
+            #[cfg(target_os = "windows")]
             Self::Nsis => "windows-x86_64-nsis",
-            Self::App if cfg!(target_arch = "aarch64") => "darwin-aarch64-app",
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::App => "darwin-aarch64-app",
+            #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
             Self::App => "darwin-x86_64-app",
+            #[cfg(target_os = "linux")]
             Self::Deb => "linux-x86_64-deb",
+            #[cfg(target_os = "linux")]
             Self::Rpm => "linux-x86_64-rpm",
         }
     }
 
     pub(super) fn filename(self, version: &str) -> String {
         let suffix = match self {
+            #[cfg(target_os = "windows")]
             Self::Nsis => "x64-setup.exe",
+            #[cfg(target_os = "macos")]
             Self::App => "universal.app.tar.gz",
+            #[cfg(target_os = "linux")]
             Self::Deb => "amd64.deb",
+            #[cfg(target_os = "linux")]
             Self::Rpm => "x86_64.rpm",
         };
         format!("HGhubX_{version}_{suffix}")
@@ -162,10 +179,11 @@ pub(super) fn install(
         // process still runs its original Mach-O image.
         #[cfg(target_os = "macos")]
         if detect() != Some(Kind::App) {
-            return Err("应用安装版本已变化，请重新打开应用后再检查更新".into());
+            return Err(crate::i18n_err::key("error.updateInstallChanged"));
         }
-        update.install(bytes).map_err(|_| "系统安装未完成")
-            .map_err(str::to_string)
+        update
+            .install(bytes)
+            .map_err(|_| crate::i18n_err::key("error.updateSystemInstallIncomplete"))
     }
 }
 
@@ -178,29 +196,28 @@ fn install_linux(kind: Kind, bytes: &[u8]) -> Result<(), String> {
         Kind::Deb => (DPKG, &["--refuse-downgrade", "--install"]),
         // rpm --upgrade rejects an older EVR unless explicitly overridden.
         Kind::Rpm => (RPM, &["--upgrade"]),
-        _ => return Err("当前安装方式不支持应用内更新".into()),
     };
     // A sealed anonymous file ensures the system package manager sees the
     // verified bytes, even across the authorization prompt or a path race.
     let raw = unsafe { libc::memfd_create(c"hghubx-update".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
-    if raw < 0 { return Err("无法准备系统安装包".into()); }
+    if raw < 0 { return Err(crate::i18n_err::key("error.updateLinuxPrepareFailed")); }
     // SAFETY: ownership of the newly allocated fd is transferred exactly once.
     let mut payload = unsafe { File::from_raw_fd(raw) };
-    payload.write_all(bytes).map_err(|_| "无法写入系统安装包")?;
+    payload.write_all(bytes).map_err(|_| crate::i18n_err::key("error.updateLinuxPrepareFailed"))?;
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     if unsafe { libc::fcntl(payload.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err("更新文件无法固定为只读".into());
+        return Err(crate::i18n_err::key("error.updateLinuxPrepareFailed"));
     }
     let path = format!("/proc/{}/fd/{}", std::process::id(), payload.as_raw_fd());
     let status = Command::new(PKEXEC).args(["--disable-internal-agent", program])
         .args(options).args(["--", &path])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().map_err(|_| "无法打开系统授权窗口")?;
+        .status().map_err(|_| crate::i18n_err::key("error.updateLinuxAuthDialogFailed"))?;
     if status.success() {
         Ok(())
     } else if matches!(status.code(), Some(126 | 127)) {
-        Err("系统安装未获授权".into())
+        Err(crate::i18n_err::key("error.updateLinuxAuthDenied"))
     } else {
-        Err("系统软件包安装失败".into())
+        Err(crate::i18n_err::key("error.updateLinuxInstallFailed"))
     }
 }

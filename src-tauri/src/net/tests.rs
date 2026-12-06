@@ -1,6 +1,5 @@
 use super::*;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -79,6 +78,8 @@ fn transport_errors_redact_proxy_auth_without_hiding_failure_category() {
     assert!(safe.contains("https://example.com/") && safe.contains("[::1]:7897 refused"));
     assert!(safe.contains("socks5h://[redacted]@proxy.example:1080/path"));
     assert_eq!(redact_error_proxy_auth("tls handshake eof"), "tls handshake eof");
+    assert_eq!(redact_error_proxy_auth(r#"{\"u\":\"https://u:p@[::1%25eth0]:8080/p?a=1,b=2\"}"#), r#"{\"u\":\"https://[redacted]@[::1%25eth0]:8080/p\"}"#);
+    assert_eq!(redact_error_proxy_auth("[https://u:p@a.com/p?t=1] {u:https://u:p@b.com/q#f}"), "[https://[redacted]@a.com/p] {u:https://[redacted]@b.com/q}");
 }
 
 #[test]
@@ -102,17 +103,21 @@ async fn media_recovers_from_failed_system_dns() {
     let raw = crate::env::var("TEST_MEDIA_URL").expect("HGHUBX_TEST_MEDIA_URL");
     let target = url::Url::parse(&raw).unwrap();
     let host = target.host_str().unwrap();
-    let port = target.port_or_known_default().unwrap();
-    let failed_client = reqwest::Client::builder()
-        .no_proxy()
-        .resolve_to_addrs(host, &["127.0.0.1:9".parse().unwrap()])
-        .connect_timeout(Duration::from_millis(100))
-        .build()
-        .unwrap();
     refresh_client();
-    CLIENTS.lock().unwrap().insert(
-        client_key(crate::network_policy::strict_security(), host, port, false, &ProxyRoute::for_config(&crate::proxy::snapshot(), &target)),
-        (Instant::now() + CLIENT_TTL, Arc::new(failed_client)),
+    let route = ProxyRoute::for_config(&crate::proxy::snapshot(), &target);
+    let key = crate::net_pool::PoolKey {
+        strict: crate::network_policy::strict_security(),
+        public_dns: false,
+        proxy_active: route.active,
+        route_fingerprint: route.fingerprint(),
+        generation: route.generation(),
+    };
+    crate::net_pool::inject_pin_for_test(
+        key,
+        route.explicit.as_deref(),
+        host,
+        &["127.0.0.1:9".parse().unwrap()],
+        CLIENT_TTL,
     );
     let (_, bytes) = fetch_bytes(&raw).await.expect("备用 DNS 应恢复真实媒体下载");
     assert!(!bytes.is_empty());
@@ -135,8 +140,8 @@ async fn terminal_errors_do_not_retry_but_transient_failures_can_recover() {
         "HTTP 404 Not Found: <html>nginx</html>",
         "HTTP 403 Forbidden",
         "401",
-        "禁止访问内网",
-        "重定向次数超过限制",
+        "SEC_POLICY_PRIVATE_ADDR",
+        "NET_REDIRECT_LIMIT",
     ] {
         let calls = AtomicUsize::new(0);
         assert!(with_retry(true, || async {
@@ -147,7 +152,7 @@ async fn terminal_errors_do_not_retry_but_transient_failures_can_recover() {
         .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{error}");
     }
-    for error in ["HTTP 503 Service Unavailable", "请求超时"] {
+    for error in ["HTTP 503 Service Unavailable", "NET_TIMEOUT"] {
         let calls = AtomicUsize::new(0);
         let value = with_retry(true, || {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
@@ -184,24 +189,15 @@ async fn non_idempotent_operations_are_attempted_once() {
 #[test]
 fn pinned_clients_expire_without_extending_the_dns_ttl() {
     let now = Instant::now();
-    let client = Arc::new(reqwest::Client::new());
-    let mut cache = ClientCache::new();
-    cache.insert(
-        "true:example.com:443".into(),
-        (now + CLIENT_TTL, client.clone()),
+    let addrs = vec!["1.1.1.1:0".parse().unwrap()];
+    let mut cache = crate::net_pool::DnsPinCache::default();
+    cache.insert("example.com".into(), addrs.clone(), now + CLIENT_TTL, now);
+    assert_eq!(
+        cache.get("example.com", now + Duration::from_secs(29)),
+        Some(addrs)
     );
-    assert!(Arc::ptr_eq(
-        &cached_client(
-            &cache,
-            "true:example.com:443",
-            now + Duration::from_secs(29)
-        )
-        .unwrap(),
-        &client
-    ));
-    assert!(cached_client(&cache, "true:example.com:443", now + CLIENT_TTL).is_none());
-    assert!(cached_client(&cache, "false:example.com:443", now).is_none());
-    assert!(cached_client(&cache, "true:example.com:8443", now).is_none());
+    assert!(cache.get("example.com", now + CLIENT_TTL).is_none());
+    assert!(cache.get("other.example", now).is_none());
 }
 
 #[test]
@@ -239,8 +235,8 @@ fn proxy_credentials_and_query_are_redacted() {
         redact_proxy("socks5://alice:secret@[::1]:1080"),
         "socks5://[::1]:1080"
     );
-    for raw in ["alice:secret@127.0.0.1:7897", "not a url secret", ""] {
-        assert_eq!(redact_proxy(raw), "[已配置，原始值已隐藏]");
+    for raw in ["alice:secret@127.0.0.1:7897", "file:///secret/path?token=1", "mailto:alice@example.com", "not a url secret", ""] {
+        assert_eq!(redact_proxy(raw), "network.proxyConfiguredRedacted");
     }
 }
 
@@ -306,7 +302,7 @@ fn custom_line_round_trip_and_failed_save_preserve_previous_selection() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("line.json");
-    let next = LineConfig { base: "https://mirror.fixture.invalid".into(), custom: true };
+    let next = LineConfig { base: "https://mirror.fixture.invalid".into(), custom: true, source_id: None };
     let mut current = LineConfig::default();
     save_line(&mut current, next.clone(), Some(&path)).unwrap();
     assert_eq!(persisted_line(&std::fs::read_to_string(&path).unwrap()), Some(next.clone()));
@@ -314,7 +310,7 @@ fn custom_line_round_trip_and_failed_save_preserve_previous_selection() {
     assert!(save_line(&mut current, LineConfig::default(), Some(&failed_path)).is_err());
     assert_eq!(current, next);
     assert_eq!(persisted_line(&std::fs::read_to_string(&path).unwrap()), Some(next));
-    let fallback = LineConfig { base: "https://fallback.fixture.invalid".into(), custom: false };
+    let fallback = LineConfig { base: "https://fallback.fixture.invalid".into(), custom: false, source_id: None };
     save_line(&mut current, fallback.clone(), Some(&path)).unwrap();
     assert_eq!(persisted_line(&std::fs::read_to_string(&path).unwrap()), Some(fallback));
     std::fs::remove_dir_all(dir).unwrap();
@@ -322,13 +318,14 @@ fn custom_line_round_trip_and_failed_save_preserve_previous_selection() {
 
 #[tokio::test]
 async fn private_get_is_rejected_before_network() {
-    let err = get(
+    let err = get_with_dns(
         "http://127.0.0.1:1/private",
         Duration::from_secs(1),
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
-    assert!(err.contains("禁止访问"));
+    assert_eq!(err, "SEC_POLICY_PRIVATE_ADDR");
 }

@@ -11,9 +11,9 @@ function androidBridge(): AndroidOrientationBridge | undefined {
 }
 
 /**
- * Request or release landscape screen orientation across iOS, Android, and WebViews.
- * Preserves the Tauri `set_orientation` IPC command on all platforms so iOS native
- * geometry requests and browser tests observe the same contract.
+ * Request or release landscape screen orientation across iOS, HarmonyOS, Android, and WebViews.
+ * Preserves the Tauri `set_orientation` IPC command on all platforms so iOS/HarmonyOS native
+ * orientation requests and browser tests observe the same contract.
  */
 export function setMobileOrientation(landscape: boolean): void {
   try {
@@ -32,9 +32,32 @@ export function setMobileOrientation(landscape: boolean): void {
   } catch { /* ignore */ }
 }
 
-/** Synchronize native mobile immersive system-bar visibility during fullscreen playback. */
+let lastImmersive: boolean | null = null;
+let lastImmersiveBridge: AndroidOrientationBridge | undefined;
+let visibilityResetBound = false;
+
+function ensureImmersiveVisibilityReset(): void {
+  if (visibilityResetBound || typeof document === "undefined") return;
+  visibilityResetBound = true;
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) lastImmersive = null;
+  });
+}
+
+/**
+ * Synchronize native mobile immersive system-bar visibility during fullscreen playback
+ * across iOS, HarmonyOS (`set_immersive` IPC), and Android (`__HG_ANDROID__.setImmersive`).
+ * Deduplicates consecutive identical transitions while resetting on foreground resume.
+ */
 export function setMobileImmersive(enabled: boolean): void {
+  ensureImmersiveVisibilityReset();
   const bridge = androidBridge();
+  if (lastImmersive === enabled && lastImmersiveBridge === bridge) return;
+  lastImmersive = enabled;
+  lastImmersiveBridge = bridge;
+  try {
+    void invoke("set_immersive", { enabled }).catch(() => {});
+  } catch { /* ignore */ }
   if (typeof bridge?.setImmersive !== "function") return;
   try { bridge.setImmersive(enabled); } catch { /* ignore */ }
 }

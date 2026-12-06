@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 import { installTvFixture } from "../tests/tv-remote-fixture.mjs";
 
@@ -104,6 +105,22 @@ const catalogStatus = page => page.evaluate(async () => {
   const read = db.transaction("checkpoints", "readonly").objectStore("checkpoints").get(window.__tvFixture.base);
   const value = await new Promise((resolve, reject) => { read.onsuccess = () => resolve(read.result); read.onerror = () => reject(read.error); }); db.close(); return value;
 });
+const waitForCatalogComplete = async page => {
+  await page.waitForFunction(async () => {
+    try {
+      const request = indexedDB.open("hghubx-tv-catalog-v1", 1);
+      const db = await new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+      if (!db.objectStoreNames.contains("checkpoints")) { db.close(); return false; }
+      const read = db.transaction("checkpoints", "readonly").objectStore("checkpoints").get(window.__tvFixture.base);
+      const value = await new Promise((resolve, reject) => { read.onsuccess = () => resolve(read.result); read.onerror = () => reject(read.error); });
+      db.close();
+      return Boolean(value?.complete);
+    } catch {
+      return false;
+    }
+  });
+  await page.locator(".tv-search-sync-badge").waitFor({ state: "detached" });
+};
 try {
   process.env.VITE_APP_EDITION = "tv";
   mediaDirectory = await mkdtemp(join(tmpdir(), "hghubx-tv-media-"));
@@ -112,7 +129,7 @@ try {
     // Worker-only dependencies otherwise arrive after the first page has mounted
     // and Vite can invalidate its optimized graph in the middle of a scenario.
     optimizeDeps: { include: ["pinyin-pro"] },
-    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, open: false } });
+    server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false, hmr: false, open: false } });
   await vite.listen(); origin = `http://127.0.0.1:${vite.httpServer.address().port}`;
   let executablePath = process.env.BROWSER_EXECUTABLE;
   if (!executablePath) {
@@ -245,7 +262,7 @@ try {
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const cells = await measure();
       assert.equal(cells.length, 2, "Both episodes must render");
-      const expected = parseFloat(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)) * 4.6667;
+      const expected = parseFloat(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)) * 5;
       for (const [index, cell] of cells.entries()) {
         assert(Math.abs(cell.height - expected) <= 1, `${width}px: episode ${index + 1} height ${cell.height} must equal ${expected}`);
         assert(cell.scrollHeight <= cell.clientHeight + 1, `${width}px: episode ${index + 1} content must fit its fixed cell`);
@@ -261,7 +278,7 @@ try {
   await scenario("actual-worker-initials-resume-errors", async () => {
     const { page } = await open();
     await activate(page, "nav-search");
-    await page.getByText(/目录同步完成/).waitFor();
+    await waitForCatalogComplete(page);
     const status = await catalogStatus(page); assert.equal(status.count, 12); assert.equal(status.complete, true);
     const matches = await page.evaluate(async () => {
       const { queryCatalog } = await import("/src/tv/search/catalog.ts");
@@ -282,7 +299,7 @@ try {
     const failed = await catalogStatus(page); assert.equal(failed.complete, false); assert.equal(failed.channels[0].nextPage, 2);
     assert.equal(await page.locator('[data-tv-focus="search:video:1"]').count(), 1, "Sync errors retain old matches");
     await page.evaluate(async () => { window.__tvFixture.catalogMode = "normal"; await (await import("/src/tv/search/catalog.ts")).retryCatalog(window.__tvFixture.base, true); });
-    await page.getByText(/目录同步完成/).waitFor();
+    await waitForCatalogComplete(page);
     return { matches, checkpoint: status, repeatedPageStopped: true, maxPostConcurrency: await page.evaluate(() => window.__tvFixture.postMax) };
   });
   await scenario("post-qualification-retry-source-discard", async () => {
@@ -436,6 +453,70 @@ try {
     assert((await calls(page, "api_play")).every(call => call.args.id === 1 && call.args.ep === 2));
     return { confirmTwoStages: true, previewCancelCommit: true, finalPartNoOtherWork: true };
   });
+  await scenario("picture-enhancement-tv-stacking", async () => {
+    const { page } = await open();
+    await activate(page, "nav-settings");
+    const enhanceToggle = page.locator('[data-tv-focus="picture-enhancement"]');
+    await enhanceToggle.waitFor();
+    assert.equal(await enhanceToggle.getAttribute("aria-checked"), "false");
+    await activate(page, "picture-enhancement");
+    assert.equal(await enhanceToggle.getAttribute("aria-checked"), "true");
+
+    await activate(page, "nav-home");
+    await page.locator('[data-tv-region="home-推荐"] [data-tv-focus="video:1"]').waitFor();
+    await activate(page, "video:1");
+    await activate(page, "detail:video:1:part:1");
+    await page.waitForFunction(() => {
+      const video = document.querySelector("video");
+      const canvas = document.querySelector("canvas[data-picture-enhancement]");
+      return Boolean(video && video.currentTime > 0.1 && canvas?.dataset.pictureEnhancement === "enhanced" && Number(canvas.dataset.frames || 0) > 0);
+    }, null, { timeout: 15000 });
+    await page.waitForFunction(() => document.querySelector(".tv-player-controls")?.hidden === true, null, { timeout: 10000 });
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".tv-player-controls")?.hidden === false && document.activeElement?.getAttribute("data-tv-focus") === "player:play");
+    const layout = await page.evaluate(() => {
+      const video = document.querySelector("video");
+      const host = video?.parentElement;
+      const canvas = document.querySelector("canvas[data-picture-enhancement]");
+      const controls = document.querySelector(".tv-player-controls");
+      const playBtn = document.querySelector('[data-tv-focus="player:play"]');
+      const rect = playBtn.getBoundingClientRect();
+      const hitStack = document.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+        .map(el => el.className || el.tagName);
+      const controlsIdx = hitStack.findIndex(name => String(name).includes("tv-player-controls"));
+      const canvasIdx = hitStack.findIndex(name => String(name).includes("hg-super-resolution"));
+      const videoIdx = hitStack.findIndex(name => String(name).includes("tv-player-surface"));
+      return {
+        crossorigin: video?.getAttribute("crossorigin"),
+        hostIsolation: host ? getComputedStyle(host).isolation : null,
+        hostPosition: host ? getComputedStyle(host).position : null,
+        hostHeight: host ? host.getBoundingClientRect().height : 0,
+        canvasMode: canvas?.dataset.pictureEnhancement,
+        canvasFrames: Number(canvas?.dataset.frames || 0),
+        canvasDisplay: canvas ? getComputedStyle(canvas).display : null,
+        controlsZ: controls ? getComputedStyle(controls).zIndex : null,
+        videoZ: video ? getComputedStyle(video).zIndex : null,
+        modal: document.querySelector("[data-tv-modal]")?.getAttribute("data-tv-modal") ?? null,
+        controlsIdx,
+        canvasIdx,
+        videoIdx,
+        hitStack: hitStack.slice(0, 6),
+      };
+    });
+    assert.equal(layout.crossorigin, "anonymous", "TV /seg MP4 must set crossorigin='anonymous'");
+    assert.equal(layout.hostIsolation, "isolate", "VideoSurface host must isolate stacking in TV");
+    assert.equal(layout.hostPosition, "relative");
+    assert.ok(layout.hostHeight > 0, "VideoSurface host must have non-zero height in TV");
+    assert.equal(layout.canvasMode, "enhanced");
+    assert.ok(layout.canvasFrames > 0);
+    assert.equal(layout.canvasDisplay, "block");
+    assert.equal(layout.controlsZ, "2");
+    assert.equal(layout.videoZ, "1");
+    assert.ok(layout.controlsIdx !== -1 && (layout.canvasIdx === -1 || layout.controlsIdx < layout.canvasIdx) && (layout.videoIdx === -1 || layout.controlsIdx < layout.videoIdx),
+      `TV controls must stack above enhanced canvas and video: ${JSON.stringify(layout)}`);
+    await screenshot(page, "player-picture-enhancement-1280x720.png");
+    return layout;
+  });
   await scenario("720p-1080p-4k-layout", async () => {
     const { page } = await open(); const measurements = [];
     await page.locator('[data-tv-region="home-推荐"] .tv-card').first().waitFor();
@@ -464,7 +545,7 @@ try {
     await page.locator('[data-tv-region="home-推荐"] .tv-card').first().waitFor();
     assert.equal(await page.locator('[data-tv-modal="tv-pin-gate"]').count(), 0);
     await activate(page, "nav-settings");
-    await activate(page, "settings-启动密码");
+    await activate(page, "settings-general");
     const toggle = page.locator('[data-tv-focus="pin-toggle"]');
     await toggle.waitFor();
     assert.equal(await toggle.getAttribute("aria-checked"), "false");
@@ -515,13 +596,13 @@ try {
     assert.equal(await gate.count(), 0);
 
     await activate(page, "nav-settings");
-    await activate(page, "settings-启动密码");
+    await activate(page, "settings-general");
     await activate(page, "pin-lock-now");
     await gate.waitFor({ state: "visible" });
     for (const d of ["2", "5", "8", "0"]) await page.keyboard.press(d);
     await page.locator('[data-tv-region="home-推荐"] .tv-card').first().waitFor();
     await activate(page, "nav-settings");
-    await activate(page, "settings-启动密码");
+    await activate(page, "settings-general");
     await activate(page, "pin-change");
     const pinModal = page.locator('[data-tv-modal="settings-pin"]');
     await pinModal.getByText("请输入当前 4 位 PIN 码", { exact: true }).waitFor();

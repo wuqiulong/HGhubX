@@ -1,27 +1,55 @@
 import { LiquidIndicator, Loader } from "../shared/ui/ios/effects";
 import { Button } from "../shared/ui/ios/controls";
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { useStore, type Page, type Tab } from "../shared/model/store";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useAccount, useLoginModal, useNavigation, usePlaybackChrome, usePreferences, useSourceState, useToast, type Page, type Tab } from "../shared/model/store";
 import { PageCoveredContext } from "../shared/model/pageVisibility";
-import { isMobile, selfTest } from "../shared/api/api";
+import { closeQuickOverlay, openSourceSwitcher as requestOpenSourceSwitcher, useQuickOverlay } from "../shared/model/quickOverlays";
+import { ActiveSourcePill } from "../shared/ui/ActiveSourcePill";
+import { api, APP_VERSION, isMobile, platform, selfTest } from "../shared/api/api";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { exportSourceOrganizationMap } from "../shared/lan/merge";
+import {
+  LAN_EVENTS,
+  type LanHandoffEvent,
+  type LanSourcesReceivedEvent,
+  type LanSyncPayload,
+  type LanSyncReceivedEvent,
+} from "../shared/lan/types";
+import { useContentPreferences } from "../shared/model/contentPreferences";
+import { autoLineEnabled } from "../shared/network/autoLine";
+import { readLanBgSync, writeLanBgSync } from "../shared/storage/storage";
+import LanInterconnect, {
+  applyStandardLanSyncPayload,
+  isLanInterconnectForegroundActive,
+  notifyLanSourceChanged,
+  standardDeviceKind,
+} from "../features/settings/LanInterconnect";
+import { LanHandoffBanner } from "../features/settings/LanHandoffModal";
 import { runBack, subscribeNativeBack, syncOhosBackIntercept, useHasBackConsumer } from "../shared/lib/back";
 import { useEdgeSwipeBack } from "../shared/ui/hooks/useEdgeSwipeBack";
+import { useLongPress } from "../shared/ui/hooks/useLongPress";
 import { exitApp } from "../shared/lib/appLifecycle";
 import { exitDocumentFullscreen, getFullscreenElement } from "../shared/lib/fullscreen";
 import { initMobileHaptics, triggerHaptic } from "../shared/lib/haptics";
 import Home from "../features/feed/Home";
-import { HomeNavIdleContext, type HomeNavIdle } from "../features/feed/fsIdle";
+import { DuoSeatedDeckContext, HomeNavIdleContext, type HomeNavIdle } from "../features/feed/fsIdle";
 import LoginModal from "../features/account/LoginModal";
 import { Empty, ToastHost } from "../shared/ui/ui";
+import ErrorBoundary from "../shared/ui/ErrorBoundary";
 import { DesktopRail, DesktopTitleBar } from "./shell/DesktopChrome";
 import ResizeHandles from "./shell/ResizeHandles";
 import { tracePlayback } from "../shared/diagnostics/playbackDiagnostics";
 import { IGrid, IGridF, IHome, IHomeF, ISearch, IUser, IUserF } from "../shared/ui/icons";
-import { tr, useLocale } from "../shared/i18n";
+import AppUpdateDot from "../shared/ui/AppUpdateDot";
+import AppUpdatePrompt from "../features/settings/AppUpdatePrompt";
+import QuickLanguageBar from "../shared/ui/QuickLanguageBar";
+import { useAppUpdateDialog } from "../shared/model/appUpdater";
+import { formatUserError } from "../shared/api/errorFormat";
+import { N_, tr, useLocale } from "../shared/i18n";
 import DemoSourceBanner from "./DemoSourceBanner";
 import { isDemoOfflineSource } from "../shared/lib/demoSource";
-import { useIosDuoLayout, useIosDuoRootSync, type DuoBarEdge } from "../shared/lib/iosDuo";
+import { useViewportLayout, useViewportRootSync, type DuoBarEdge } from "../shared/lib/viewportLayout";
 
 // Local chunks load on first visit; visited tabs stay mounted as before.
 // Feed (+ hls.js) is separated from the initial shell so cold start mounts chrome and
@@ -33,6 +61,10 @@ const Category = lazy(() => import("../features/category/Category"));
 const ChannelPage = lazy(() => import("../features/category/Category").then(module => ({ default: module.ChannelPage })));
 const Profile = lazy(() => import("../features/account/Profile"));
 const SettingsPage = lazy(() => import("../features/settings/Settings"));
+const SourceQuickSwitcher = lazy(() => import("../features/settings/SourceQuickSwitcher"));
+const SourceManager = lazy(() => import("../features/settings/SourceManager"));
+const LinePicker = lazy(() => import("../features/settings/LinePicker"));
+const ProxySettingsOverlay = lazy(() => import("../features/settings/ProxySettings").then(module => ({ default: module.ProxySettingsOverlay })));
 const PostsPage = lazy(() => import("../features/posts/Posts").then(module => ({ default: module.PostsPage })));
 const PostDetail = lazy(() => import("../features/posts/Posts").then(module => ({ default: module.PostDetail })));
 const TopicsPage = lazy(() => import("../features/discover/Discover").then(module => ({ default: module.TopicsPage })));
@@ -42,23 +74,51 @@ const AuthorsPage = lazy(() => import("../features/authors/AuthorsPage").then(mo
 const TagPage = lazy(() => import("../features/discover/Discover").then(module => ({ default: module.TagPage })));
 const FollowingPage = lazy(() => import("../features/account/User").then(module => ({ default: module.FollowingPage })));
 const UserPage = lazy(() => import("../features/account/User").then(module => ({ default: module.UserPage })));
+const KeyboardShortcutsModal = lazy(() => import("../features/feed/KeyboardShortcutsModal"));
 
 function PageLoading() {
-  return <div className="absolute inset-0 grid place-items-center bg-bg"><Loader label={tr("页面加载中")} /></div>;
+  return <div className="absolute inset-0 grid place-items-center bg-bg"><Loader label={tr("app.loadingPage")} /></div>;
 }
 
-const SELECTABLE_TEXT = 'input, textarea, [contenteditable="true"], .select-text, .article-body';
-const isSelectableText = (target: EventTarget | null) => target instanceof Element && !!target.closest(SELECTABLE_TEXT);
+function OverlayLoading({ label }: { label: string }) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={label}
+      className="fixed inset-0 z-[260] grid place-items-center bg-black/45 backdrop-blur-sm"
+    >
+      <div className="rounded-(--r-lg) bg-s1 px-6 py-5 elev-2">
+        <Loader label={label} />
+      </div>
+    </div>
+  );
+}
+
+const SELECTABLE_TEXT = 'input, textarea, [contenteditable="true"], [contenteditable=""], .select-text, .article-body';
+const isSelectableText = (target: EventTarget | null) => {
+  const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  return Boolean(el?.closest(SELECTABLE_TEXT));
+};
 
 function useAvailableTabs(): readonly Tab[] {
-  const { capabilities, activeSource } = useStore();
-  const canCategory = capabilities.catalog.categories || capabilities.catalog.tags || capabilities.catalog.rankings || capabilities.catalog.authors || capabilities.posts || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
-  const tabs: Tab[] = [];
-  if (capabilities.home) tabs.push("home");
-  if (capabilities.search) tabs.push("search");
-  if (canCategory) tabs.push("category");
-  tabs.push("profile");
-  return tabs;
+  const { capabilities, activeSource } = useSourceState();
+  const canHome = capabilities.home;
+  const canSearch = capabilities.search;
+  const canCategory = capabilities.catalog.categories
+    || capabilities.catalog.tags
+    || capabilities.catalog.rankings
+    || capabilities.catalog.authors
+    || capabilities.posts
+    || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
+  return useMemo<readonly Tab[]>(() => {
+    const tabs: Tab[] = [];
+    if (canHome) tabs.push("home");
+    if (canSearch) tabs.push("search");
+    if (canCategory) tabs.push("category");
+    tabs.push("profile");
+    return tabs;
+  }, [canHome, canSearch, canCategory]);
 }
 
 type TabSwipeVisual = {
@@ -104,21 +164,28 @@ function sameTabList(a: readonly Tab[], b: readonly Tab[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
-function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge; homeIdle?: HomeNavIdle | null; duoEdge?: DuoBarEdge }) {
-  const { tab, setTab } = useStore();
+function TabBar({ swipe, homeIdle, duoEdge = "bottom", onOpenSourceSwitcher }: {
+  swipe: TabSwipeBridge;
+  homeIdle?: HomeNavIdle | null;
+  duoEdge?: DuoBarEdge;
+  onOpenSourceSwitcher?: () => void;
+}) {
+  const updateDescription = useId();
+  const { tab, setTab } = useNavigation();
   const availableTabs = useAvailableTabs();
   const allItems = [
-    { key: "home", label: tr("首页"), Icon: IHome, Active: IHomeF },
-    { key: "search", label: tr("搜索"), Icon: ISearch, Active: ISearch },
-    { key: "category", label: tr("分类"), Icon: IGrid, Active: IGridF },
-    { key: "profile", label: tr("我的"), Icon: IUser, Active: IUserF },
+    { key: "home", label: tr("nav.home"), Icon: IHome, Active: IHomeF },
+    { key: "search", label: tr("common.search"), Icon: ISearch, Active: ISearch },
+    { key: "category", label: tr("nav.categories"), Icon: IGrid, Active: IGridF },
+    { key: "profile", label: tr("nav.profile"), Icon: IUser, Active: IUserF },
   ] as const;
   const duoVertical = duoEdge === "right" || duoEdge === "left";
   const allAvailable = allItems.filter(item => availableTabs.includes(item.key));
   const searchItem = duoVertical ? allAvailable.find(item => item.key === "search") : undefined;
   const items = searchItem ? allAvailable.filter(item => item.key !== "search") : allAvailable;
   const tabKeys = items.map(item => item.key);
-  const index = Math.max(0, items.findIndex(item => item.key === tab));
+  const activeIndex = items.findIndex(item => item.key === tab);
+  const index = Math.max(0, activeIndex);
   const glassRef = useRef<HTMLDivElement>(null);
   const dropRef = useRef<HTMLDivElement>(null);
   const glowRef = useRef<HTMLSpanElement>(null);
@@ -146,6 +213,54 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
   const [dragState, setDragState] = useState<{ active: boolean; previewIndex: number }>({
     active: false,
     previewIndex: index,
+  });
+
+  const tabKeysRef = useRef(tabKeys);
+  tabKeysRef.current = tabKeys;
+  const swipeRef = useRef(swipe);
+  swipeRef.current = swipe;
+
+  const cancelBarDrag = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    if (dragRafRef.current) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = 0;
+    }
+    pendingDragRef.current = null;
+    if (drag.dragging) {
+      try {
+        if (glassRef.current?.hasPointerCapture(drag.pointerId)) {
+          glassRef.current.releasePointerCapture(drag.pointerId);
+        }
+      } catch { /* ignore */ }
+      swipeRef.current.endDrag(drag.startIndex, drag.startIndex, tabKeysRef.current);
+    }
+    if (glowRef.current) glowRef.current.style.opacity = "0";
+    setDragState({ active: false, previewIndex: index });
+    homeIdle?.onActivity();
+  }, [homeIdle, index]);
+
+  useEffect(() => {
+    const onBlur = () => cancelBarDrag();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") cancelBarDrag();
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [cancelBarDrag]);
+
+  const homeLongPress = useLongPress({
+    enabled: Boolean(onOpenSourceSwitcher),
+    onLongPress: () => onOpenSourceSwitcher?.(),
+    onLongPressStart: cancelBarDrag,
+    allowContextMenu: false,
+    allowKeyboardMenu: true,
   });
 
   const moveGlow = (x: number, visible: boolean) => {
@@ -237,6 +352,7 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
     }
     if (!drag.dragging) {
       if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.1) return;
+      homeLongPress.cancel();
       drag.dragging = true;
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       swipe.startDrag(drag.startIndex, tabKeys);
@@ -310,13 +426,13 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
     e.stopPropagation();
   };
 
-  const previewIndex = dragState.active ? dragState.previewIndex : index;
+  const previewIndex = dragState.active ? dragState.previewIndex : activeIndex;
   const overVideo = tab === "home";
   const [keyboardFocus, setKeyboardFocus] = useState(false);
   const idlePhase = homeIdle && (keyboardFocus || dragState.active ? "visible" : homeIdle.phase);
   const hidden = idlePhase === "hidden";
 
-  return <nav className="hg-tabbar ios-mobile-nav" aria-label={tr("主导航")} data-over-video={overVideo}
+  return <nav className="hg-tabbar ios-mobile-nav" aria-label={tr("app.mainNavigation")} data-over-video={overVideo}
       data-home-nav-idle={idlePhase || undefined} inert={hidden || undefined} aria-hidden={hidden || undefined}
       style={homeIdle ? { "--idle-controls-opacity": homeIdle.fadeOpacity } as CSSProperties : undefined}
       onPointerDownCapture={homeIdle?.onActivity}
@@ -330,6 +446,7 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
         homeIdle?.onActivity();
       }}>
       <div ref={glassRef} className="hg-glass" data-dragging={dragState.active ? "true" : undefined}
+        style={{ "--tab-count": Math.max(1, items.length) } as CSSProperties}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={(e) => finishDrag(e, false)}
@@ -341,9 +458,13 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
         {items.map(({ key, label, Icon, Active }, i) => {
           const isHighlighted = previewIndex === i;
           const Glyph = isHighlighted ? Active : Icon;
+          const isHome = key === "home";
           return <Button key={key} className="ios-mobile-nav-item"
             data-preview={dragState.active && isHighlighted ? "true" : undefined}
-            onClick={() => {
+            aria-describedby={key === "profile" ? updateDescription : undefined}
+            {...(isHome ? homeLongPress.bind : {})}
+            onClick={(event) => {
+              if (isHome && homeLongPress.consumeSuppressedClick(event)) return;
               if (key === "home" && tab === "home") {
                 window.dispatchEvent(new Event("hg:home-refresh"));
                 return;
@@ -363,7 +484,15 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
               setTab(key);
             }}
             aria-current={tab === key ? "page" : undefined}>
-            <Glyph size={22} /><span>{label}</span>
+            {key === "profile" ? (
+              <i className="relative inline-flex not-italic">
+                <Glyph size={22} />
+                <AppUpdateDot descriptionId={updateDescription} />
+              </i>
+            ) : (
+              <Glyph size={22} />
+            )}
+            <span>{label}</span>
           </Button>;
         })}
       </div>
@@ -385,34 +514,44 @@ function TabBar({ swipe, homeIdle, duoEdge = "bottom" }: { swipe: TabSwipeBridge
 }
 
 /* ============ 堆栈页面 ============ */
-function StackPage(props: Parameters<typeof StackPageContent>[0]) {
-  return <Suspense fallback={<PageLoading />}><StackPageContent {...props} /></Suspense>;
-}
+const StackPage = memo(function StackPage(props: Parameters<typeof StackPageContent>[0]) {
+  useLocale();
+  return (
+    <ErrorBoundary
+      name={`stack:${props.page.kind}`}
+      edition="standard"
+      resetKeys={[props.page.key]}
+      onBack={props.onBack}
+    >
+      <Suspense fallback={<PageLoading />}><StackPageContent {...props} /></Suspense>
+    </ErrorBoundary>
+  );
+});
 
-function StackPageContent({ page, onBack, wide, top, bottomInset, loginOpen }: {
-  page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; loginOpen: boolean;
+function StackPageContent({ page, onBack, wide, top, bottomInset, overlayOpen }: {
+  page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; overlayOpen: boolean;
 }) {
-  const { capabilities } = useStore();
-  const unsupported = <Empty icon={<IGrid size={26} />} title={tr("当前视频源不支持该功能")} action={tr("返回")} onAction={onBack} />;
+  const { capabilities, accountFeatures } = useSourceState();
+  const unsupported = <Empty icon={<IGrid size={26} />} title={tr("app.currentSourceDoesNotSupportThis")} action={tr("common.back")} onAction={onBack} />;
   if (page.kind === "feed") {
     return (
       <Feed videoIds={page.videoIds} startIndex={page.index} title={page.title} kind={page.feedKind || "video"}
         startEp={page.startEp} startTime={page.startTime}
-        mode="context" active={top && !loginOpen} bottomInset={bottomInset} onBack={onBack} />
+        mode="context" active={top && !overlayOpen} bottomInset={bottomInset} onBack={onBack} />
     );
   }
   if (page.kind === "channel") return <ChannelPage cate={page.cate} name={page.name} onBack={onBack} wide={wide} />;
   if (page.kind === "ranks") return capabilities.catalog.rankings ? <RankPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "settings") return <SettingsPage onBack={onBack} wide={wide} initialSection={page.section} />;
   if (page.kind === "posts") return capabilities.posts ? <PostsPage onBack={onBack} wide={wide} /> : unsupported;
-  if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !loginOpen} /> : unsupported;
+  if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !overlayOpen} /> : unsupported;
   if (page.kind === "topics") return capabilities.catalog.topics ? <TopicsPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "topic") return capabilities.catalog.topics ? <TopicPage slug={page.slug} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "tags") return capabilities.catalog.tags ? <TagsPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "tag") return capabilities.catalog.tags ? <TagPage tag={page.tag} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "authors") return capabilities.catalog.authors ? <AuthorsPage onBack={onBack} wide={wide} /> : unsupported;
-  if (page.kind === "following") return capabilities.account ? <FollowingPage onBack={onBack} wide={wide} /> : unsupported;
-  if (page.kind === "user") return capabilities.catalog.authors || capabilities.account ? <UserPage id={page.id} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "following") return capabilities.account && accountFeatures.following ? <FollowingPage onBack={onBack} wide={wide} /> : unsupported;
+  if (page.kind === "user") return capabilities.catalog.authors || (capabilities.account && accountFeatures.profile) ? <UserPage id={page.id} name={page.name} onBack={onBack} wide={wide} /> : unsupported;
   return null;
 }
 
@@ -507,17 +646,85 @@ function LayerBox({
   );
 }
 
+const HomeTabPane = memo(function HomeTabPane({ sourceScope, active, bottomInset, onHome }: {
+  sourceScope: string;
+  active: boolean;
+  bottomInset: number;
+  /** Passed by MainTabs so React.memo re-renders on locale switches. */
+  locale: string;
+  onHome?: () => void;
+}) {
+  const resetKeys = useMemo(() => [sourceScope], [sourceScope]);
+  return (
+    <ErrorBoundary name="tab:home" edition="standard" resetKeys={resetKeys} onHome={onHome}>
+      <Home key={sourceScope} active={active} bottomInset={bottomInset} />
+    </ErrorBoundary>
+  );
+});
+
+const SearchTabPane = memo(function SearchTabPane({ sourceScope, active, wide, onHome }: {
+  sourceScope: string;
+  active: boolean;
+  wide: boolean;
+  /** Passed by MainTabs so React.memo re-renders on locale switches. */
+  locale: string;
+  onHome?: () => void;
+}) {
+  const resetKeys = useMemo(() => [sourceScope], [sourceScope]);
+  return (
+    <ErrorBoundary name="tab:search" edition="standard" resetKeys={resetKeys} onHome={onHome}>
+      <Suspense fallback={<PageLoading />}><Search key={sourceScope} active={active} wide={wide} /></Suspense>
+    </ErrorBoundary>
+  );
+});
+
+const CategoryTabPane = memo(function CategoryTabPane({ sourceScope, active, wide, onHome }: {
+  sourceScope: string;
+  active: boolean;
+  wide: boolean;
+  /** Passed by MainTabs so React.memo re-renders on locale switches. */
+  locale: string;
+  onHome?: () => void;
+}) {
+  const resetKeys = useMemo(() => [sourceScope], [sourceScope]);
+  return (
+    <ErrorBoundary name="tab:category" edition="standard" resetKeys={resetKeys} onHome={onHome}>
+      <Suspense fallback={<PageLoading />}><Category key={sourceScope} wide={wide} active={active} /></Suspense>
+    </ErrorBoundary>
+  );
+});
+
+const ProfileTabPane = memo(function ProfileTabPane({ sourceScope, active, wide, onHome }: {
+  sourceScope: string;
+  active: boolean;
+  wide: boolean;
+  /** Passed by MainTabs so React.memo re-renders on locale switches. */
+  locale: string;
+  onHome?: () => void;
+}) {
+  const resetKeys = useMemo(() => [sourceScope], [sourceScope]);
+  return (
+    <ErrorBoundary name="tab:profile" edition="standard" resetKeys={resetKeys} onHome={onHome}>
+      <Suspense fallback={<PageLoading />}><Profile key={sourceScope} wide={wide} active={active} /></Suspense>
+    </ErrorBoundary>
+  );
+});
+
 /* ============ 应用主体 ============ */
-function MainTabs({ wide, pageActive, covered, bottomInset, swipe }: {
+const MainTabs = memo(function MainTabs({ wide, pageActive, covered, bottomInset, swipe }: {
   wide: boolean;
   pageActive: boolean;
   covered: boolean;
   bottomInset: number;
   swipe?: TabSwipeBridge;
 }) {
-  const { tab, activeSource } = useStore();
+  const locale = useLocale();
+  const { tab, setTab } = useNavigation();
+  const { activeSource } = useSourceState();
   const sourceScope = activeSource?.id ?? "";
   const availableTabs = useAvailableTabs();
+  const defaultTab = availableTabs[0] ?? "profile";
+  const goDefaultTab = useCallback(() => setTab(defaultTab), [setTab, defaultTab]);
   const [visited, setVisited] = useState<ReadonlySet<Tab>>(() => new Set());
   useEffect(() => {
     if (pageActive && availableTabs.includes(tab)) setVisited(previous => previous.has(tab) ? previous : new Set([...previous, tab]));
@@ -587,6 +794,13 @@ function MainTabs({ wide, pageActive, covered, bottomInset, swipe }: {
     };
   }, [swipeVisual, covered, availableTabsKey]);
 
+  const paneRefs = useMemo<Record<Tab, (node: HTMLDivElement | null) => void>>(() => ({
+    home: (node) => { if (swipeRef.current) swipeRef.current.panesRef.current.home = node; },
+    search: (node) => { if (swipeRef.current) swipeRef.current.panesRef.current.search = node; },
+    category: (node) => { if (swipeRef.current) swipeRef.current.panesRef.current.category = node; },
+    profile: (node) => { if (swipeRef.current) swipeRef.current.panesRef.current.profile = node; },
+  }), []);
+
   const inSwipeView = (key: Tab) => swiping && swipeVisual.visibleTabs.includes(key);
   const mounted = (key: Tab) => availableTabs.includes(key)
     && (visited.has(key) || (pageActive && tab === key) || inSwipeView(key));
@@ -604,29 +818,33 @@ function MainTabs({ wide, pageActive, covered, bottomInset, swipe }: {
     const pointerClass = swiping || tab !== key ? "pointer-events-none" : "";
     return `absolute inset-0 ${activeClass} ${bgClass} ${swipeClass} ${pointerClass}`.trim();
   };
-  const setPaneRef = (key: Tab) => (node: HTMLDivElement | null) => {
-    if (swipe) swipe.panesRef.current[key] = node;
-  };
   // First visits mount on demand; subsequent switches preserve queries, scroll and playback state.
   // DialogFrame's syncBackground() owns modal inertness so portals inside fullscreenElement never inherit ancestor inert.
   return (
     <LayerBox hidden={covered} inert={covered} ariaHidden={covered} className="absolute inset-0">
-      <div ref={setPaneRef("home")} data-tab-pane="home" data-visited={visited.has("home") ? "true" : undefined} className={paneClass("home")} inert={covered || tab !== "home"} aria-hidden={!pageActive || tab !== "home"}>{mounted("home") && <Home key={sourceScope} active={pageActive && tab === "home" && !swiping} bottomInset={bottomInset} />}</div>
-      <div ref={setPaneRef("search")} data-tab-pane="search" data-visited={visited.has("search") ? "true" : undefined} className={`${paneClass("search")} duo-page-safe-pad`} inert={covered || tab !== "search"} aria-hidden={!pageActive || tab !== "search"}>{mounted("search") && <Suspense fallback={<PageLoading />}><Search key={sourceScope} active={pageActive && tab === "search" && !swiping} wide={wide} /></Suspense>}</div>
-      <div ref={setPaneRef("category")} data-tab-pane="category" data-visited={visited.has("category") ? "true" : undefined} className={`${paneClass("category")} duo-page-safe-pad`} inert={covered || tab !== "category"} aria-hidden={!pageActive || tab !== "category"}>{mounted("category") && <Suspense fallback={<PageLoading />}><Category key={sourceScope} wide={wide} active={pageActive && tab === "category" && !swiping} /></Suspense>}</div>
-      <div ref={setPaneRef("profile")} data-tab-pane="profile" data-visited={visited.has("profile") ? "true" : undefined} className={`${paneClass("profile")} duo-page-safe-pad`} inert={covered || tab !== "profile"} aria-hidden={!pageActive || tab !== "profile"}>{mounted("profile") && <Suspense fallback={<PageLoading />}><Profile key={sourceScope} wide={wide} active={pageActive && tab === "profile" && !swiping} /></Suspense>}</div>
+      <div ref={paneRefs.home} data-tab-pane="home" data-visited={visited.has("home") ? "true" : undefined} className={paneClass("home")} inert={covered || tab !== "home"} aria-hidden={!pageActive || tab !== "home"}>{mounted("home") && <HomeTabPane sourceScope={sourceScope} active={pageActive && tab === "home" && !swiping} bottomInset={bottomInset} locale={locale} onHome={defaultTab !== "home" ? goDefaultTab : undefined} />}</div>
+      <div ref={paneRefs.search} data-tab-pane="search" data-visited={visited.has("search") ? "true" : undefined} className={`${paneClass("search")} duo-page-safe-pad`} inert={covered || tab !== "search"} aria-hidden={!pageActive || tab !== "search"}>{mounted("search") && <SearchTabPane sourceScope={sourceScope} active={pageActive && tab === "search" && !swiping} wide={wide} locale={locale} onHome={defaultTab !== "search" ? goDefaultTab : undefined} />}</div>
+      <div ref={paneRefs.category} data-tab-pane="category" data-visited={visited.has("category") ? "true" : undefined} className={`${paneClass("category")} duo-page-safe-pad`} inert={covered || tab !== "category"} aria-hidden={!pageActive || tab !== "category"}>{mounted("category") && <CategoryTabPane sourceScope={sourceScope} active={pageActive && tab === "category" && !swiping} wide={wide} locale={locale} onHome={defaultTab !== "category" ? goDefaultTab : undefined} />}</div>
+      <div ref={paneRefs.profile} data-tab-pane="profile" data-visited={visited.has("profile") ? "true" : undefined} className={`${paneClass("profile")} duo-page-safe-pad`} inert={covered || tab !== "profile"} aria-hidden={!pageActive || tab !== "profile"}>{mounted("profile") && <ProfileTabPane sourceScope={sourceScope} active={pageActive && tab === "profile" && !swiping} wide={wide} locale={locale} onHome={defaultTab !== "profile" ? goDefaultTab : undefined} />}</div>
     </LayerBox>
   );
-}
+});
 
-function AppBody() {
-  const { platform, tab, setTab, stack, pop, loginOpen, setLoginOpen, fs, setFs, clean, locked, activeSource } = useStore();
-  const duo = useIosDuoLayout(platform === "ios");
-  useIosDuoRootSync(duo, platform === "ios");
+function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher }: {
+  sourceOverlayOpen: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
+  const { tab, setTab, stack, pop } = useNavigation();
+  const { fs, setFs, clean, locked } = usePlaybackChrome();
+  const { loginOpen, setLoginOpen } = useLoginModal();
+  const { activeSource, capabilities, sourceStateStatus } = useSourceState();
+  const duo = useViewportLayout(isMobile);
+  useViewportRootSync(duo, isMobile);
   const availableTabs = useAvailableTabs();
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(false);
   const [homeNavIdle, setHomeNavIdle] = useState<HomeNavIdle | null>(null);
+  const [homeSeatedMounted, setHomeSeatedMounted] = useState(false);
   const [shortLandscape, setShortLandscape] = useState(false);
   const tabSwipePanesRef = useRef<Partial<Record<Tab, HTMLDivElement | null>>>({});
   const tabSwipePosRef = useRef(0);
@@ -634,11 +852,8 @@ function AppBody() {
   const tabSwipeVisualRef = useRef(tabSwipeVisual);
   tabSwipeVisualRef.current = tabSwipeVisual;
 
-  const tabSwipe: TabSwipeBridge = {
-    visual: tabSwipeVisual,
-    panesRef: tabSwipePanesRef,
-    posRef: tabSwipePosRef,
-    startDrag(startIndex, tabs) {
+  const tabSwipeHandlers = useMemo(() => ({
+    startDrag(startIndex: number, tabs: readonly Tab[]) {
       tabSwipePosRef.current = startIndex;
       const startTab = tabs[startIndex];
       if (!startTab) return;
@@ -657,7 +872,7 @@ function AppBody() {
       tabSwipeVisualRef.current = next;
       setTabSwipeVisual(next);
     },
-    moveDrag(pos, tabs) {
+    moveDrag(pos: number, tabs: readonly Tab[]) {
       tabSwipePosRef.current = pos;
       const maxIndex = Math.max(0, tabs.length - 1);
       const low = Math.max(0, Math.min(maxIndex, Math.floor(pos)));
@@ -687,7 +902,7 @@ function AppBody() {
         el.style.transform = `translate3d(${(idx - pos) * 100}%, 0, 0)`;
       }
     },
-    endDrag(fromPos, targetIndex, tabs) {
+    endDrag(fromPos: number, targetIndex: number, tabs: readonly Tab[]) {
       const targetTab = tabs[targetIndex] ?? null;
       const reducedMotion = typeof window !== "undefined"
         && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -730,7 +945,14 @@ function AppBody() {
         setTabSwipeVisual(next);
       }
     },
-  };
+  }), []);
+
+  const tabSwipe = useMemo<TabSwipeBridge>(() => ({
+    visual: tabSwipeVisual,
+    panesRef: tabSwipePanesRef,
+    posRef: tabSwipePosRef,
+    ...tabSwipeHandlers,
+  }), [tabSwipeVisual, tabSwipeHandlers]);
 
   useEffect(() => {
     if ((stack.length > 0 || fs || clean || locked) && tabSwipeVisualRef.current.phase !== "idle") {
@@ -739,18 +961,20 @@ function AppBody() {
     }
   }, [stack.length, fs, clean, locked]);
 
+  const splitModeRef = useRef(duo.splitMode);
+  splitModeRef.current = duo.splitMode;
   useLayoutEffect(() => {
     const el = mainRef.current;
     if (!el) return;
     const sync = () => {
-      setWide(el.clientWidth > 640);
-      setShortLandscape(el.clientWidth > el.clientHeight && el.clientHeight <= 500);
+      setWide(el.clientWidth >= 600);
+      setShortLandscape(el.clientWidth > el.clientHeight && el.clientHeight <= 520 && splitModeRef.current === "none");
     };
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     sync();
     return () => ro.disconnect();
-  }, []);
+  }, [duo.splitMode]);
 
   /* 全局键盘 */
   useEffect(() => {
@@ -761,7 +985,7 @@ function AppBody() {
         return;
       }
       if (loginOpen) { if (e.key === "Escape") setLoginOpen(false); return; }
-      if (e.key === "Escape") { if (runBack()) return; if (fs) { setFs(false); return; } if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; } if (stack.length) pop(); return; }
+      if (e.key === "Escape") { if (runBack()) return; if (sourceOverlayOpen) { closeQuickOverlay(); return; } if (fs) { setFs(false); return; } if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; } if (stack.length) pop(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
       if (e.key === "/" && availableTabs.includes("search")) { e.preventDefault(); setTab("search"); return; }
       if (["1", "2", "3", "4"].includes(e.key) && !e.repeat) {
@@ -771,41 +995,60 @@ function AppBody() {
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, availableTabs]);
+  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, sourceOverlayOpen, fs, setFs, availableTabs]);
 
-  const pageActive = stack.length === 0 && !loginOpen;
+  const pageActive = stack.length === 0 && !loginOpen && !sourceOverlayOpen;
   const duoSideNav = duo.active && duo.barEdge !== "bottom";
-  const bottomInset = fs || clean || locked || duoSideNav || (duo.pose === "inner-seated" && tab === "home") ? 0 : (shortLandscape ? 56 : 78);
+  const hideSeatedTabBar = (duo.pose === "inner-seated" || duo.splitMode === "seated") && tab === "home" && homeSeatedMounted;
+  const bottomInset = fs || clean || locked || duoSideNav || hideSeatedTabBar ? 0 : (shortLandscape ? 56 : 78);
   /* 栈页（从搜索/分类/我的进入的播放页、图文页）没有底栏，
      底部只让出安全区。之前多留了 20px，视频底边会露出一条
      「底栏」似的窄缝（底部的压暗渐变到不了屏幕最底）。 */
   const stackInset = 0;
   const showDemoBanner = isDemoOfflineSource(activeSource) && !fs && !clean && !locked;
+  const showMobileSourceStrip =
+    !capabilities.home && !capabilities.search && !fs && !clean && !locked && stack.length === 0
+    && sourceStateStatus === "ready" && Boolean(activeSource);
 
   return (
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
       <div ref={mainRef} className="relative flex-1 min-w-0 overflow-hidden win-main flex flex-col">
         {showDemoBanner && <DemoSourceBanner />}
-        <div className="relative flex-1 min-h-0 overflow-hidden" style={showDemoBanner ? ({ "--sat": "0px" } as CSSProperties) : undefined}>
+        {showMobileSourceStrip && (
+          <div
+            className="shrink-0 flex items-center justify-end bg-bg pb-1"
+            style={{
+              paddingTop: showDemoBanner ? "8px" : "calc(var(--sat, 0px) + 8px)",
+              paddingLeft: "calc(16px + var(--sal, 0px))",
+              paddingRight: "calc(16px + var(--sar, 0px))",
+            }}
+          >
+            <ActiveSourcePill onClick={onOpenSourceSwitcher} />
+          </div>
+        )}
+        <div className="relative flex-1 min-h-0 overflow-hidden" style={showDemoBanner || showMobileSourceStrip ? ({ "--sat": "0px" } as CSSProperties) : undefined}>
           <HomeNavIdleContext.Provider value={setHomeNavIdle}>
-            <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={bottomInset} swipe={tabSwipe} />
+            <DuoSeatedDeckContext.Provider value={setHomeSeatedMounted}>
+              <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={bottomInset} swipe={tabSwipe} />
+            </DuoSeatedDeckContext.Provider>
           </HomeNavIdleContext.Provider>
 
           {stack.map((p, i) => {
             const top = i === stack.length - 1;
+            const overlayOpen = loginOpen || sourceOverlayOpen;
             return (
-              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
+              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || overlayOpen}
                 className="absolute inset-0 bg-bg isolate"
-                enterClass={platform === "android" && p.kind === "feed" ? undefined : "a-page-in"}
+                enterClass={(platform === "android" || platform === "harmony") && p.kind === "feed" ? undefined : "a-page-in"}
                 style={{ zIndex: 30 + i }}
-                swipeBack={p.kind === "feed" ? undefined : { enabled: top && !loginOpen && !fs, onBack: pop }}>
-                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={stackInset} loginOpen={loginOpen} />
+                swipeBack={p.kind === "feed" ? undefined : { enabled: top && !overlayOpen && !fs, onBack: pop }}>
+                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={stackInset} overlayOpen={overlayOpen} />
               </LayerBox>
             );
           })}
 
-          {!fs && !clean && !locked && stack.length === 0 && !(duo.pose === "inner-seated" && tab === "home") &&
-            <TabBar swipe={tabSwipe} duoEdge={duo.active ? duo.barEdge : "bottom"} homeIdle={pageActive && tab === "home" ? homeNavIdle : null} />}
+          {!fs && !clean && !locked && stack.length === 0 && !hideSeatedTabBar &&
+            <TabBar swipe={tabSwipe} duoEdge={duo.active ? duo.barEdge : "bottom"} homeIdle={pageActive && tab === "home" ? homeNavIdle : null} onOpenSourceSwitcher={onOpenSourceSwitcher} />}
         </div>
       </div>
     </div>
@@ -813,7 +1056,12 @@ function AppBody() {
 }
 
 /* ============ 桌面窗口壳（Windows / macOS / Linux）============ */
-function DesktopShell() {
+function DesktopShell({ sourceOverlayOpen, updatePromptSuppressed, langBarSuppressed, onOpenSourceSwitcher }: {
+  sourceOverlayOpen: boolean;
+  updatePromptSuppressed: boolean;
+  langBarSuppressed: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 1100);
   useEffect(() => {
     const query = matchMedia("(max-width: 1099px)");
@@ -821,82 +1069,111 @@ function DesktopShell() {
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
   }, []);
-  const { theater, platform } = useStore();
+  const { theater } = usePlaybackChrome();
   return (
     <div className={`absolute inset-0 flex flex-col bg-canvas win-root plat-${platform}`}>
       <DesktopTitleBar collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
       <div className="relative flex-1 min-h-0">
-        <ShellInner collapsed={collapsed || theater} theater={theater} />
+        <ShellInner collapsed={collapsed || theater} theater={theater} sourceOverlayOpen={sourceOverlayOpen} langBarSuppressed={langBarSuppressed} onOpenSourceSwitcher={onOpenSourceSwitcher} />
       </div>
+      <AppUpdatePrompt suppressed={updatePromptSuppressed} />
       {/* 边缘缩放热区只对无边框窗口（Windows / Linux）有效，macOS 走原生窗口边框 */}
       {(platform === "windows" || platform === "linux") && <ResizeHandles />}
     </div>
   );
 }
 
-function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boolean }) {
-  const { stack, pop, loginOpen, setLoginOpen, tab, setTab, platform, fs, setFs, setTheater, clean, locked, activeSource } = useStore();
+function ShellInner({ collapsed, theater, sourceOverlayOpen, langBarSuppressed, onOpenSourceSwitcher }: {
+  collapsed: boolean;
+  theater: boolean;
+  sourceOverlayOpen: boolean;
+  langBarSuppressed: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
+  const { stack, pop, setTab, openRootPage } = useNavigation();
+  const { fs, setFs, setTheater, clean, locked } = usePlaybackChrome();
+  const { loginOpen, setLoginOpen } = useLoginModal();
+  const { activeSource, capabilities } = useSourceState();
   const availableTabs = useAvailableTabs();
+  const canCategory = capabilities.catalog.categories || capabilities.catalog.tags || capabilities.catalog.rankings || capabilities.catalog.authors || capabilities.posts || Boolean(activeSource?.catalog?.channels?.some((c) => (c.kind === "post" ? capabilities.posts : capabilities.catalog.categories)));
+  const topStackKind = stack[stack.length - 1]?.kind;
   const mainRef = useRef<HTMLDivElement>(null);
   const [wide, setWide] = useState(true);
 
   useLayoutEffect(() => {
     const el = mainRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setWide(el.clientWidth > 640));
+    const ro = new ResizeObserver(() => setWide(el.clientWidth >= 600));
     ro.observe(el);
-    setWide(el.clientWidth > 640);
+    setWide(el.clientWidth >= 600);
     return () => ro.disconnect();
   }, []);
 
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) {
-        if (e.key === "Escape") t.blur();
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) {
+        if (e.key === "Escape" && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) t.blur();
         return;
       }
       if (loginOpen) { if (e.key === "Escape") setLoginOpen(false); return; }
       if (e.key === "Escape") {
         if (runBack()) return;
+        if (sourceOverlayOpen) { closeQuickOverlay(); return; }
         if (fs) { setFs(false); return; }
         if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; }
         if (stack.length) { pop(); return; }
         if (theater) { setTheater(false); return; }
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || e.isComposing) return;
+      if (sourceOverlayOpen || t?.closest?.('[role="dialog"], [role="menu"]')) return;
       if (e.key === "/" && availableTabs.includes("search")) { e.preventDefault(); setTab("search"); return; }
       if (["1", "2", "3", "4"].includes(e.key) && !e.repeat) {
-        const next = availableTabs[Number(e.key) - 1];
-        if (next) setTab(next);
+        if (stack.length > 0 && topStackKind === "feed") return;
+        const targets: (() => void)[] = [];
+        if (capabilities.home) targets.push(() => setTab("home"));
+        if (canCategory) targets.push(() => setTab("category"));
+        targets.push(() => setTab("profile"));
+        if (capabilities.catalog.rankings) {
+          targets.push(() => { if (stack[0]?.kind !== "ranks" || stack.length > 1) openRootPage({ kind: "ranks" }); });
+        } else {
+          targets.push(() => { if (stack[0]?.kind !== "settings" || stack.length > 1) openRootPage({ kind: "settings" }); });
+        }
+        const action = targets[Number(e.key) - 1];
+        if (action) {
+          e.preventDefault();
+          action();
+        }
       }
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [stack.length, pop, setTab, loginOpen, setLoginOpen, fs, setFs, theater, setTheater, availableTabs]);
+  }, [stack, topStackKind, pop, setTab, openRootPage, loginOpen, setLoginOpen, sourceOverlayOpen, fs, setFs, theater, setTheater, availableTabs, capabilities.home, capabilities.catalog.rankings, canCategory]);
 
-  const pageActive = stack.length === 0 && !loginOpen;
+  const pageActive = stack.length === 0 && !loginOpen && !sourceOverlayOpen;
   const showDemoBanner = isDemoOfflineSource(activeSource) && !fs && !clean && !locked;
 
   return (
     <div className={`absolute inset-0 flex bg-canvas plat-${platform}`}>
-      {!theater && <DesktopRail collapsed={collapsed} />}
+      {!theater && <DesktopRail collapsed={collapsed} onOpenSourceSwitcher={onOpenSourceSwitcher} />}
       <div ref={mainRef} className={`relative flex-1 min-w-0 overflow-hidden win-main flex flex-col ${theater ? "is-theater-main" : ""}`}>
         {showDemoBanner && <DemoSourceBanner />}
         <div className="relative flex-1 min-h-0 overflow-hidden">
           <MainTabs wide={wide} pageActive={pageActive} covered={stack.length > 0} bottomInset={14} />
           {stack.map((p, i) => {
             const top = i === stack.length - 1;
+            const overlayOpen = loginOpen || sourceOverlayOpen;
             return (
-              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || loginOpen}
+              <LayerBox key={p.key} hidden={!top} inert={!top} ariaHidden={!top || overlayOpen}
                 className="absolute inset-0 bg-bg isolate" enterClass="win-page-in"
                 style={{ zIndex: 30 + i }}>
-                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} loginOpen={loginOpen} />
+                <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} overlayOpen={overlayOpen} />
               </LayerBox>
             );
           })}
         </div>
+        <QuickLanguageBar surface="launch" suppressed={langBarSuppressed || theater} />
       </div>
     </div>
   );
@@ -905,41 +1182,432 @@ function ShellInner({ collapsed, theater }: { collapsed: boolean; theater: boole
 const supportsCssMax = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("top", "max(1px, 2px)");
 
 /* ============ 移动端（无壳） ============ */
-function MobileShell() {
-  const { platform } = useStore();
-  const duo = useIosDuoLayout(platform === "ios");
+function MobileShell({ sourceOverlayOpen, updatePromptSuppressed, onOpenSourceSwitcher }: {
+  sourceOverlayOpen: boolean;
+  updatePromptSuppressed: boolean;
+  onOpenSourceSwitcher?: () => void;
+}) {
+  const duo = useViewportLayout(isMobile);
   const duoSide = duo.active && duo.barEdge !== "bottom";
   const minTop = "12px";
   const minBottom = platform === "android" ? "24px" : duoSide ? "10px" : "16px";
-  const safeStyle = supportsCssMax
-    ? {
-        "--sat": `max(var(--native-sat, 0px), env(safe-area-inset-top, 0px), ${minTop})`,
-        "--sab": `max(var(--native-sab, 0px), env(safe-area-inset-bottom, 0px), ${minBottom})`,
-        "--sal": "max(var(--native-sal, 0px), env(safe-area-inset-left, 0px))",
-        "--sar": "max(var(--native-sar, 0px), env(safe-area-inset-right, 0px))",
-      }
-    : {
-        "--sat": `var(--native-sat, ${minTop})`,
-        "--sab": `var(--native-sab, ${minBottom})`,
-        "--sal": "var(--native-sal, 0px)",
-        "--sar": "var(--native-sar, 0px)",
-      };
+  const sat = supportsCssMax ? `max(var(--native-sat, 0px), env(safe-area-inset-top, 0px), ${minTop})` : `var(--native-sat, ${minTop})`;
+  const sab = supportsCssMax ? `max(var(--native-sab, 0px), env(safe-area-inset-bottom, 0px), ${minBottom})` : `var(--native-sab, ${minBottom})`;
+  const sal = supportsCssMax ? "max(var(--native-sal, 0px), env(safe-area-inset-left, 0px))" : "var(--native-sal, 0px)";
+  const sar = supportsCssMax ? "max(var(--native-sar, 0px), env(safe-area-inset-right, 0px))" : "var(--native-sar, 0px)";
+  const safeStyle = { "--sat": sat, "--sab": sab, "--sal": sal, "--sar": sar };
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty("--sat", sat);
+    root.style.setProperty("--sab", sab);
+    root.style.setProperty("--sal", sal);
+    root.style.setProperty("--sar", sar);
+    return () => {
+      root.style.removeProperty("--sat");
+      root.style.removeProperty("--sab");
+      root.style.removeProperty("--sal");
+      root.style.removeProperty("--sar");
+    };
+  }, [sat, sab, sal, sar]);
+
   return (
     <div className={`absolute inset-0 flex flex-col bg-canvas plat-${platform}`}
       style={safeStyle as React.CSSProperties}>
       <div className="relative flex-1 min-h-0">
-        <AppBody />
+        <AppBody sourceOverlayOpen={sourceOverlayOpen} onOpenSourceSwitcher={onOpenSourceSwitcher} />
       </div>
+      <AppUpdatePrompt suppressed={updatePromptSuppressed} />
     </div>
   );
+}
+
+function LoginModalHost() {
+  const { loginOpen } = useLoginModal();
+  const [rendered, setRendered] = useState(loginOpen);
+  useEffect(() => {
+    if (loginOpen) {
+      setRendered(true);
+      return;
+    }
+    if (!rendered) return;
+    const reduced = typeof window !== "undefined"
+      && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 220);
+    return () => window.clearTimeout(timer);
+  }, [loginOpen, rendered]);
+  if (!loginOpen && !rendered) return null;
+  return <LoginModal />;
 }
 
 /* ============ 入口 ============ */
 export default function App() {
   useLocale();
-  const { platform, loginOpen, setLoginOpen, tab, setTab, stack, pop, fs, setFs, capabilities, sourceStateStatus, activeSource } = useStore();
+  const { tab, setTab, stack, push, pop } = useNavigation();
+  const { fs, setFs, clean, locked } = usePlaybackChrome();
+  const { loginOpen, setLoginOpen } = useLoginModal();
+  const { capabilities, sourceState, sourceStateStatus, activeSource, refreshSourceState } = useSourceState();
+  const { accountScope, accountSync, favs, postFavs, mergePeerLibraries, exportSourceLibraries } = useAccount();
+  const { preferHevc, setPreferHevc } = usePreferences();
+  const toast = useToast();
+  const { preferences: contentPrefs } = useContentPreferences();
   const availableTabs = useAvailableTabs();
   const defaultTab = availableTabs[0] ?? "profile";
+  const sourceSwitchAvailable = sourceStateStatus === "ready";
+  const quickOverlay = useQuickOverlay();
+  const [sourceSwitcherVisited, setSourceSwitcherVisited] = useState(false);
+  const [sourceManagerOpen, setSourceManagerOpen] = useState(false);
+  const [sourceManagerVisited, setSourceManagerVisited] = useState(false);
+  const [linePickerVisited, setLinePickerVisited] = useState(false);
+  const [proxySettingsVisited, setProxySettingsVisited] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [shortcutsVisited, setShortcutsVisited] = useState(false);
+  const [lanOpen, setLanOpen] = useState(false);
+  const [lanInitialTarget, setLanInitialTarget] = useState<string | null>(null);
+  const [lanBgEnabled, setLanBgEnabled] = useState<boolean>(() => readLanBgSync());
+  const [incomingHandoff, setIncomingHandoff] = useState<LanHandoffEvent | null>(null);
+  const [pendingHandoffNav, setPendingHandoffNav] = useState<LanHandoffEvent | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const lanBgStartedRef = useRef(false);
+  const sourceSwitcherOpen = sourceSwitchAvailable && quickOverlay === "source";
+  const linePickerOpen = capabilities.lines && quickOverlay === "line";
+  const proxySettingsOpen = quickOverlay === "proxy";
+  const openSourceSwitcher = useCallback(() => {
+    if (!sourceSwitchAvailable) return;
+    requestOpenSourceSwitcher();
+  }, [sourceSwitchAvailable]);
+  const rootOverlayOpen = sourceSwitcherOpen || sourceManagerOpen || linePickerOpen || proxySettingsOpen || shortcutsOpen || lanOpen;
+
+  useEffect(() => {
+    if (sourceSwitcherOpen) setSourceSwitcherVisited(true);
+    if (linePickerOpen) setLinePickerVisited(true);
+    if (proxySettingsOpen) setProxySettingsVisited(true);
+  }, [sourceSwitcherOpen, linePickerOpen, proxySettingsOpen]);
+
+  useEffect(() => {
+    if ((quickOverlay === "line" && !capabilities.lines) || (quickOverlay === "source" && !sourceSwitchAvailable)) {
+      closeQuickOverlay();
+    }
+  }, [quickOverlay, capabilities.lines, sourceSwitchAvailable]);
+
+  useEffect(() => {
+    if (quickOverlay !== null && sourceManagerOpen) setSourceManagerOpen(false);
+    if (quickOverlay !== null && shortcutsOpen) setShortcutsOpen(false);
+    if (quickOverlay !== null && lanOpen) { setLanOpen(false); setLanInitialTarget(null); }
+  }, [quickOverlay, sourceManagerOpen, shortcutsOpen, lanOpen]);
+
+  // Global LAN Interconnect background listener (opt-in, default OFF) + Play Handoff receiver
+  const lanCtxRef = useRef({
+    sourceState,
+    activeSource,
+    accountScope,
+    preferHevc,
+    contentPrefs,
+    mergePeerLibraries,
+    exportSourceLibraries,
+    setPreferHevc,
+    refreshSourceState,
+    toast,
+  });
+  lanCtxRef.current = {
+    sourceState,
+    activeSource,
+    accountScope,
+    preferHevc,
+    contentPrefs,
+    mergePeerLibraries,
+    exportSourceLibraries,
+    setPreferHevc,
+    refreshSourceState,
+    toast,
+  };
+
+  const pushGlobalLanSnapshot = useCallback(async () => {
+    const ctx = lanCtxRef.current;
+    let ids = ctx.sourceState && ctx.sourceState !== "unsupported"
+      ? ctx.sourceState.sources.map((s) => s.id)
+      : undefined;
+    try {
+      const st = await api.sourceState();
+      ids = st.sources.map((s) => s.id);
+    } catch { /* fallback to store */ }
+    let lineBySource: Record<string, string> | undefined;
+    if (ctx.activeSource?.id) {
+      try {
+        const line = await api.lineState();
+        if (line.base) lineBySource = { [ctx.activeSource.id]: line.base };
+      } catch { /* optional */ }
+    }
+    const payload: LanSyncPayload = {
+      libraries: ctx.exportSourceLibraries(ids),
+      contentPrefs: {
+        blockedTags: ctx.contentPrefs.blockedTags,
+        pinnedTags: ctx.contentPrefs.pinnedTags,
+      },
+      sourceOrg: exportSourceOrganizationMap(ids),
+      playbackPrefs: {
+        preferHevc: ctx.preferHevc,
+        autoLine: autoLineEnabled(),
+        ...(lineBySource ? { lineBySource } : {}),
+      },
+    };
+    await api.lanUpdateLocalSnapshot(payload).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void api.lanGetConfig().then((cfg) => {
+      if (!alive) return;
+      writeLanBgSync(cfg.allowBackground);
+      setLanBgEnabled(cfg.allowBackground);
+    }).catch(() => {});
+
+    const onBgToggle = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ allowBackground?: boolean }>).detail;
+      if (typeof detail?.allowBackground === "boolean") {
+        writeLanBgSync(detail.allowBackground);
+        setLanBgEnabled(detail.allowBackground);
+      }
+    };
+    const onOpenLan = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ initialTarget?: string | null }>).detail;
+      closeQuickOverlay();
+      setSourceManagerOpen(false);
+      setShortcutsOpen(false);
+      setLanInitialTarget(detail?.initialTarget ?? null);
+      setLanOpen(true);
+    };
+    window.addEventListener("hg:lan-bg-config-changed", onBgToggle);
+    window.addEventListener("hg:open-lan-interconnect", onOpenLan);
+    return () => {
+      alive = false;
+      window.removeEventListener("hg:lan-bg-config-changed", onBgToggle);
+      window.removeEventListener("hg:open-lan-interconnect", onOpenLan);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (lanBgEnabled) {
+      lanBgStartedRef.current = true;
+      const ensureBgSession = () => {
+        if (isLanInterconnectForegroundActive()) return;
+        void pushGlobalLanSnapshot();
+        void api.lanSessionStart({
+          deviceName: null,
+          deviceKind: standardDeviceKind(),
+          edition: "standard",
+          appVersion: APP_VERSION,
+          discoverable: false,
+          allowBackground: true,
+        }).catch(() => {});
+      };
+      ensureBgSession();
+      const onVisibility = () => {
+        if (document.visibilityState === "visible") ensureBgSession();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("online", ensureBgSession);
+      return () => {
+        document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("online", ensureBgSession);
+      };
+    }
+    if (lanBgStartedRef.current) {
+      lanBgStartedRef.current = false;
+      if (!isLanInterconnectForegroundActive()) {
+        void api.lanSessionStop({ keepBackground: false }).catch(() => {});
+      }
+    }
+    return undefined;
+  }, [lanBgEnabled, pushGlobalLanSnapshot]);
+
+  useEffect(() => () => {
+    if (lanBgStartedRef.current) {
+      lanBgStartedRef.current = false;
+      void api.lanSessionStop({ keepBackground: false }).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!lanBgEnabled) return undefined;
+    const timer = window.setTimeout(() => {
+      void pushGlobalLanSnapshot();
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [
+    lanBgEnabled,
+    activeSource?.id,
+    favs.length,
+    postFavs.length,
+    accountSync.favoritesKnown,
+    preferHevc,
+    contentPrefs.blockedTags,
+    contentPrefs.pinnedTags,
+    pushGlobalLanSnapshot,
+  ]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: UnlistenFn[] = [];
+    const register = <T,>(eventName: string, handler: (payload: T) => void) => {
+      void listen<T>(eventName, (event) => {
+        if (disposed || event.payload === undefined) return;
+        handler(event.payload);
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }).catch(() => {});
+    };
+
+    register<LanHandoffEvent>(LAN_EVENTS.handoff, (ev) => {
+      setIncomingHandoff(ev);
+    });
+
+    register<LanSourcesReceivedEvent>(LAN_EVENTS.sourcesReceived, (ev) => {
+      if (isLanInterconnectForegroundActive()) return;
+      const importedCount = Array.isArray(ev.imported) ? ev.imported.length : 0;
+      if (importedCount > 0) {
+        notifyLanSourceChanged();
+        lanCtxRef.current.refreshSourceState();
+        lanCtxRef.current.toast(tr("lan.sourcesImported", importedCount), "ok", "lan-sources");
+      }
+    });
+
+    register<LanSyncReceivedEvent>(LAN_EVENTS.syncReceived, (ev) => {
+      if (isLanInterconnectForegroundActive()) return;
+      const ctx = lanCtxRef.current;
+      const installedIds = ctx.sourceState && ctx.sourceState !== "unsupported"
+        ? ctx.sourceState.sources.map((s) => s.id)
+        : undefined;
+      void applyStandardLanSyncPayload(ev.payload, {
+        installedSourceIds: installedIds,
+        activeSourceId: ctx.activeSource?.id ?? null,
+        accountScope: ctx.accountScope,
+        mergePeerLibraries: ctx.mergePeerLibraries,
+        setPreferHevc: ctx.setPreferHevc,
+      }).then((summary) => {
+        if (!disposed && summary) ctx.toast(summary, "ok", "lan-sync");
+      }).catch(() => {});
+    });
+
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        try { unlisten(); } catch { /* ignore */ }
+      }
+    };
+  }, []);
+
+  const openHandoffPage = useCallback((ev: LanHandoffEvent) => {
+    if (ev.payload.kind === "post") {
+      push({ kind: "post", id: ev.payload.id });
+    } else {
+      push({
+        kind: "feed",
+        videoIds: [ev.payload.id],
+        index: 0,
+        title: ev.payload.title || tr("lan.handoffTitle"),
+        startEp: typeof ev.payload.ep === "number" && ev.payload.ep > 0 ? ev.payload.ep : undefined,
+        startTime: typeof ev.payload.positionSecs === "number" && ev.payload.positionSecs > 0
+          ? ev.payload.positionSecs
+          : undefined,
+      });
+    }
+  }, [push]);
+
+  useEffect(() => {
+    if (!pendingHandoffNav) return undefined;
+    if (activeSource?.id !== pendingHandoffNav.payload.sourceId) return undefined;
+    const ev = pendingHandoffNav;
+    // Defer one macrotask so AppProvider's activeSource change effect clears the old stack first.
+    const timer = window.setTimeout(() => {
+      openHandoffPage(ev);
+      setPendingHandoffNav(null);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [pendingHandoffNav, activeSource?.id, openHandoffPage]);
+
+  const handlePlayHandoff = useCallback(async (ev: LanHandoffEvent) => {
+    if (handoffBusy) return;
+    setHandoffBusy(true);
+    try {
+      if (ev.payload.sourceId && ev.payload.sourceId !== activeSource?.id) {
+        setPendingHandoffNav(ev);
+        await api.sourceActivate(ev.payload.sourceId);
+        notifyLanSourceChanged();
+        refreshSourceState();
+      } else {
+        openHandoffPage(ev);
+      }
+      setIncomingHandoff(null);
+    } catch (err) {
+      setPendingHandoffNav(null);
+      toast(formatUserError(err, N_("common.failed")), "info");
+    } finally {
+      setHandoffBusy(false);
+    }
+  }, [handoffBusy, activeSource?.id, refreshSourceState, openHandoffPage, toast]);
+
+  useEffect(() => {
+    if (!sourceSwitchAvailable) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.repeat || e.altKey) return;
+      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey) return;
+      if (e.key.toLowerCase() !== "s") return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (loginOpen || sourceManagerOpen) return;
+      e.preventDefault();
+      if (sourceSwitcherOpen) closeQuickOverlay();
+      else requestOpenSourceSwitcher();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [sourceSwitchAvailable, sourceSwitcherOpen, loginOpen, sourceManagerOpen]);
+
+  useEffect(() => {
+    if (isMobile) return undefined;
+    const onOpenShortcuts = () => {
+      if (!shortcutsOpen && document.querySelector(".shortcuts-modal")) return;
+      setShortcutsVisited(true);
+      setShortcutsOpen(true);
+    };
+    const onQuestionKey = (e: KeyboardEvent) => {
+      if (e.key !== "?" || e.repeat || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+      if (loginOpen || rootOverlayOpen || target?.closest?.('[role="dialog"], [role="menu"]')) return;
+      for (const dialog of document.querySelectorAll<HTMLElement>('[role="dialog"], [role="menu"]')) {
+        if (dialog.closest('[inert], [hidden], [aria-hidden="true"]')) continue;
+        if (dialog.getAttribute("aria-hidden") === "true") continue;
+        return;
+      }
+      e.preventDefault();
+      setShortcutsVisited(true);
+      setShortcutsOpen(true);
+    };
+    window.addEventListener("hg:open-shortcuts", onOpenShortcuts);
+    window.addEventListener("keydown", onQuestionKey);
+    return () => {
+      window.removeEventListener("hg:open-shortcuts", onOpenShortcuts);
+      window.removeEventListener("keydown", onQuestionKey);
+    };
+  }, [shortcutsOpen, loginOpen, rootOverlayOpen]);
+
+  const updateDialogOpen = useAppUpdateDialog() !== null;
+  const topStack = stack[stack.length - 1];
+  const topStackKind = topStack?.kind;
+  const updatePromptSuppressed =
+    fs || clean || locked || loginOpen || rootOverlayOpen || topStackKind === "settings";
+  const langBarSuppressed =
+    isMobile ||
+    updatePromptSuppressed ||
+    updateDialogOpen ||
+    (tab === "home" && stack.length === 0) ||
+    topStackKind === "feed" ||
+    topStackKind === "post";
+  const toastBottomOffset =
+    isMobile && tab === "home" && stack.length === 0 && !fs && !clean && !locked ? 148 : 96;
   useEffect(() => {
     if (!availableTabs.includes(tab)) setTab(defaultTab);
   }, [availableTabs, tab, defaultTab, setTab]);
@@ -979,10 +1647,12 @@ export default function App() {
      层级：面板/弹层 → 全屏 → 登录框 → 页面栈 → 回首页 → 退出/退后台。
      不注册这个监听，Android 会直接 webView.goBack() 或退出，HarmonyOS 则被原生默认拦截吞掉。 */
   const hasBackConsumer = useHasBackConsumer();
-  const canConsumeBack = hasBackConsumer || fs || loginOpen || stack.length > 0 || tab !== defaultTab;
+  const canConsumeBack = hasBackConsumer || rootOverlayOpen || Boolean(incomingHandoff) || fs || loginOpen || stack.length > 0 || tab !== defaultTab;
   const backRef = useRef<() => void>(() => {});
   backRef.current = () => {
     if (runBack()) return;                                  // 最上层弹窗/播放器面板
+    if (incomingHandoff && !handoffBusy) { setIncomingHandoff(null); return; }
+    if (rootOverlayOpen) { closeQuickOverlay(); setSourceManagerOpen(false); setShortcutsOpen(false); setLanOpen(false); setLanInitialTarget(null); return; }
     if (fs) { setFs(false); return; }                        // 沉浸全屏
     if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; }
     if (loginOpen) { setLoginOpen(false); return; }
@@ -1012,9 +1682,74 @@ export default function App() {
 
   return (
     <>
-      {isMobile ? <MobileShell /> : <DesktopShell />}
-      {capabilities.account && <LoginModal />}
-      <ToastHost />
+      {isMobile
+        ? <MobileShell sourceOverlayOpen={rootOverlayOpen} updatePromptSuppressed={updatePromptSuppressed} onOpenSourceSwitcher={sourceSwitchAvailable ? openSourceSwitcher : undefined} />
+        : <DesktopShell sourceOverlayOpen={rootOverlayOpen} updatePromptSuppressed={updatePromptSuppressed} langBarSuppressed={langBarSuppressed} onOpenSourceSwitcher={sourceSwitchAvailable ? openSourceSwitcher : undefined} />}
+      {capabilities.account && <LoginModalHost />}
+      {sourceSwitchAvailable && (sourceSwitcherVisited || sourceSwitcherOpen) && (
+        <Suspense fallback={sourceSwitcherOpen ? <OverlayLoading label={tr("common.switchSource")} /> : null}>
+          <SourceQuickSwitcher
+            open={sourceSwitcherOpen}
+            onClose={closeQuickOverlay}
+            onManage={() => {
+              closeQuickOverlay();
+              setSourceManagerVisited(true);
+              setSourceManagerOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
+      {sourceSwitchAvailable && sourceManagerVisited && (
+        <Suspense fallback={sourceManagerOpen ? <OverlayLoading label={tr("common.manageSources")} /> : null}>
+          <SourceManager open={sourceManagerOpen} onClose={() => setSourceManagerOpen(false)} />
+        </Suspense>
+      )}
+      {capabilities.lines && (linePickerVisited || linePickerOpen) && (
+        <Suspense fallback={linePickerOpen ? <OverlayLoading label={tr("common.switchLine")} /> : null}>
+          <LinePicker open={linePickerOpen} onClose={closeQuickOverlay} />
+        </Suspense>
+      )}
+      {(proxySettingsVisited || proxySettingsOpen) && (
+        <Suspense fallback={proxySettingsOpen ? <OverlayLoading label={tr("app.proxySettings")} /> : null}>
+          <ProxySettingsOverlay open={proxySettingsOpen} onClose={closeQuickOverlay} />
+        </Suspense>
+      )}
+      {!isMobile && (shortcutsVisited || shortcutsOpen) && (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal
+            open={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+            isDesktop
+            mode={topStackKind === "feed" ? "context" : (tab === "home" && stack.length === 0) ? "home" : "global"}
+            kind={topStack?.kind === "feed" ? (topStack.feedKind || "video") : "video"}
+            hasVideoUrl
+            canPlay={capabilities.playback.hls || capabilities.playback.mp4}
+            canSearch={capabilities.search}
+            canComments={capabilities.detail.comments}
+            canEpisodes={capabilities.detail.episodes}
+          />
+        </Suspense>
+      )}
+      {lanOpen && (
+        <LanInterconnect
+          open={lanOpen}
+          initialTarget={lanInitialTarget}
+          onClose={() => { setLanOpen(false); setLanInitialTarget(null); }}
+          onSourcesChanged={refreshSourceState}
+        />
+      )}
+      <LanHandoffBanner
+        handoff={incomingHandoff}
+        busy={handoffBusy}
+        onDismiss={() => setIncomingHandoff(null)}
+        onPlayNow={handlePlayHandoff}
+        onGoReceiveSource={() => {
+          setIncomingHandoff(null);
+          setLanInitialTarget(null);
+          setLanOpen(true);
+        }}
+      />
+      <ToastHost bottomOffset={toastBottomOffset} />
     </>
   );
 }

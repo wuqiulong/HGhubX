@@ -3,6 +3,7 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -16,7 +17,7 @@ let vite, browser, page;
 const errors = [];
 
 try {
-  vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  vite = await createServer({ root, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false } });
   await vite.listen();
   const origin = vite.resolvedUrls.local[0];
   let executablePath = process.env.BROWSER_EXECUTABLE;
@@ -53,7 +54,9 @@ try {
         __TAURI_INTERNALS__: { async invoke(command, args = {}) {
           fixture.calls.push({ command, args });
           if (command === "app_boot") return { strict_security: true, base: fixture.base, user: fixture.loggedIn ? { id: 17, username: "fixture-user" } : null };
-          if (command === "debug_log" || command === "playback_log_write") return;
+          if (command === "debug_log" || command === "playback_log_write" || command === "lan_session_stop" || command === "lan_update_local_snapshot") return;
+          if (command === "lan_list_peers" || command === "tv_peer_list" || command === "lan_discover_refresh") return [];
+          if (command === "lan_get_config") return { deviceId: "line-fixture", deviceName: "Fixture Device", allowBackground: false };
           if (command === "playback_log_status") return { enabled: false, path: "fixture.log", error: null };
           if (command === "proxy_state") return { mode: "system", url: "", effective: null, system_proxy: false, env_proxy: false };
           if (command === "line_state") return { base: fixture.base, default: MAIN, fixed: [
@@ -102,10 +105,17 @@ try {
     }, { seed, MAIN, MIRROR });
     await page.goto(`${origin}tests/line-selection.html`);
     await page.waitForFunction(() => window.lineSelectionSnapshot?.ready);
-    const networkGroup = page.getByRole("button", { name: "视频源与连接设置", exact: true });
-    assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
-    await networkGroup.click();
-    assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
+    const networkGroup = page.locator("#settings-title-network");
+    await networkGroup.waitFor();
+    if (mobile) {
+      assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
+      await networkGroup.click();
+      assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
+    } else {
+      assert.notEqual(await networkGroup.getAttribute("aria-current"), "location");
+      await networkGroup.click();
+      assert.equal(await networkGroup.getAttribute("aria-current"), "location");
+    }
     return { context, page };
   }
 

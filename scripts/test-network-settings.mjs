@@ -4,17 +4,18 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 
 const root = resolve(process.env.NETWORK_SETTINGS_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const expectMissing = process.argv.includes("--expect-missing");
-const connectionGroupLabel = expectMissing ? "网络设置" : "视频源与连接设置";
+const connectionGroupLabel = expectMissing ? "网络设置" : "网络与安全设置";
 const output = join(root, "test-results", "network-settings", new Date().toISOString().replace(/[:.]/g, "-"));
 await mkdir(output, { recursive: true });
 const report = { environment: "Actual Settings/LinePicker/ProxySettings/store, Chromium, mocked IPC", passed: [], errors: [], external: [] };
 let vite, browser;
 try {
-  vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  vite = await createServer({ root, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false } });
   await vite.listen();
   const origin = vite.resolvedUrls.local[0];
   let executablePath = process.env.BROWSER_EXECUTABLE;
@@ -76,7 +77,28 @@ try {
             active: true,
           }],
         };
-        if (command === "tv_peer_list") return [];
+        if (command === "tv_peer_list" || command === "lan_list_peers" || command === "lan_discover_refresh" || command === "lan_unpair_peer") return [];
+        if (command === "lan_get_config") return { deviceId: "settings-fixture", deviceName: "Fixture Device", allowBackground: false };
+        if (command === "lan_session_update_config") return { deviceId: "settings-fixture", deviceName: args.deviceName || "Fixture Device", allowBackground: Boolean(args.allowBackground) };
+        if (command === "lan_session_start") {
+          return {
+            deviceId: "settings-fixture",
+            deviceName: args.deviceName || "Fixture Device",
+            deviceKind: args.deviceKind || "desktop",
+            edition: args.edition || "standard",
+            discoverable: Boolean(args.discoverable),
+            allowBackground: Boolean(args.allowBackground),
+            ip: "192.168.1.20",
+            ips: ["192.168.1.20"],
+            port: 17656,
+            qrUrl: "http://192.168.1.20:17656/?t=fixture-token&v=2",
+            pairCode: "1234",
+            expiresInSec: 600,
+            localNetworkError: null,
+          };
+        }
+        if (command === "lan_session_stop" || command === "lan_update_local_snapshot" || command === "lan_connect_cancel" || command === "lan_respond_request" || command === "lan_disconnect") return null;
+        if (command === "lan_send_handoff") return { ok: true, sourceInstalled: true };
         if (command === "cache_stats") return { usedBytes: 0, memoryBytes: 0, diskBytes: 0, limitBytes: 134217728, limitMb: 128, unlimited: false, imageCount: 0, segmentCount: 0, playlistCount: 0 };
         if (command === "cache_set_limit") return { usedBytes: 0, memoryBytes: 0, diskBytes: 0, limitBytes: args.limitMb === 0 ? 0 : (args.limitMb || 128) * 1024 * 1024, limitMb: args.limitMb ?? 128, unlimited: args.limitMb === 0, imageCount: 0, segmentCount: 0, playlistCount: 0 };
         if (command === "cache_clear") return { webCache: true, platform: "linux", freedBytes: 0, remainingBytes: 0 };
@@ -116,14 +138,21 @@ try {
     }, { theme });
     await page.goto(`${origin}tests/line-selection.html`);
     await page.waitForFunction(() => window.lineSelectionSnapshot?.ready);
-    const networkGroup = page.getByRole("button", { name: connectionGroupLabel, exact: true });
+    const networkGroup = expectMissing
+      ? page.getByRole("button", { name: connectionGroupLabel, exact: true })
+      : page.locator("#settings-title-network");
     // Historical baselines can predate the collapsible settings groups.
     if (!expectMissing || await networkGroup.count()) {
       await networkGroup.waitFor();
-      assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
-      await networkGroup.click();
-      await page.getByRole("button", { name: connectionGroupLabel, exact: true, expanded: true }).waitFor();
-      assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
+      if (mobile || expectMissing) {
+        assert.equal(await networkGroup.getAttribute("aria-expanded"), "false");
+        await networkGroup.click();
+        assert.equal(await networkGroup.getAttribute("aria-expanded"), "true");
+      } else {
+        assert.notEqual(await networkGroup.getAttribute("aria-current"), "location");
+        await networkGroup.click();
+        assert.equal(await networkGroup.getAttribute("aria-current"), "location");
+      }
     }
     return { page, context };
   }

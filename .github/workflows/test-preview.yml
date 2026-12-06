@@ -32,16 +32,34 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      pull-requests: write
       issues: write
       actions: read
     outputs:
       should_build: ${{ steps.meta.outputs.should_build }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
+      update_release_meta: ${{ steps.meta.outputs.update_release_meta }}
     steps:
-      - name: 下载 Sync Test Branch 元数据
+      - name: 检查 Sync Test Branch 元数据产物
+        id: check_bundle
         if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          COUNT="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" --jq '[.artifacts[] | select(.name == "test-sync-bundle")] | length')"
+          if [ "${COUNT:-0}" -gt 0 ]; then
+            echo "has_bundle=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_bundle=false" >> "$GITHUB_OUTPUT"
+            mkdir -p test-sync-bundle
+            printf '{"should_build":false,"commit_sha":"","short_sha":"","update_release_meta":false}\n' > test-sync-bundle/meta.json
+            echo "Sync Test Branch 未上传 test-sync-bundle（门禁已跳过），本次空跑结束。"
+          fi
+      - name: 下载 Sync Test Branch 元数据
+        if: github.event_name == 'workflow_run' && steps.check_bundle.outputs.has_bundle == 'true'
         uses: actions/download-artifact@v8
         with:
           name: test-sync-bundle
@@ -49,17 +67,17 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/checkout@v7
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.platforms == 'all'
         with:
           ref: main
           fetch-depth: 0
       - uses: actions/setup-node@v7
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.platforms == 'all'
         with:
           node-version: 22
-      - name: 手动触发时同步 test 分支
+      - name: 手动全量触发时同步 test 分支
         id: manual_sync
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.platforms == 'all'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TEST_NOTES_PATH: test-sync-bundle/test-release-notes.md
@@ -74,6 +92,34 @@ jobs:
               should_build: read("should_build") === "true",
               commit_sha: read("commit_sha"),
               short_sha: read("short_sha"),
+              update_release_meta: true,
+            }, null, 2));
+          '
+      - name: 手动单平台触发时锁定当前 test-pre 提交
+        if: github.event_name == 'workflow_dispatch' && inputs.platforms != 'all'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view test-pre --repo "$REPO" >/dev/null 2>&1; then
+            echo "::error::test-pre 尚未初始化，首次发布请选择 platforms=all"
+            exit 1
+          fi
+          TAG_SHA="$(gh api "repos/${REPO}/commits/test-pre" --jq '.sha')"
+          if [ -z "$TAG_SHA" ]; then
+            echo "::error::无法解析 test-pre 对应提交，请改用 platforms=all 重新发布"
+            exit 1
+          fi
+          mkdir -p test-sync-bundle
+          TAG_SHA="$TAG_SHA" node -e '
+            const fs = require("node:fs");
+            const sha = process.env.TAG_SHA;
+            fs.writeFileSync("test-sync-bundle/meta.json", JSON.stringify({
+              should_build: true,
+              commit_sha: sha,
+              short_sha: sha.slice(0, 7),
+              update_release_meta: false,
             }, null, 2));
           '
       - name: 解析构建元数据
@@ -82,14 +128,16 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const meta = JSON.parse(fs.readFileSync("test-sync-bundle/meta.json", "utf8"));
+            const updateMeta = meta.update_release_meta !== false;
             fs.appendFileSync(process.env.GITHUB_OUTPUT,
               `should_build=${meta.should_build ? "true" : "false"}\n` +
               `commit_sha=${meta.commit_sha || ""}\n` +
-              `short_sha=${meta.short_sha || ""}\n`);
-            console.log("Resolved preview metadata:", JSON.stringify(meta));
+              `short_sha=${meta.short_sha || ""}\n` +
+              `update_release_meta=${updateMeta ? "true" : "false"}\n`);
+            console.log("Resolved preview metadata:", JSON.stringify({ ...meta, update_release_meta: updateMeta }));
           '
       - uses: actions/upload-artifact@v7
-        if: steps.meta.outputs.should_build == 'true'
+        if: steps.meta.outputs.should_build == 'true' && steps.meta.outputs.update_release_meta == 'true'
         with:
           name: test-release-notes
           path: test-sync-bundle/test-release-notes.md
@@ -107,8 +155,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -121,12 +171,16 @@ jobs:
           node scripts/set-version.mjs "$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
+          prefix-key: preview-rust-v2
+          save-if: ${{ github.event_name != 'workflow_run' }}
       - name: 构建（NSIS 安装包）
         run: pnpm tauri build --bundles nsis
       - name: 收集产物（安装包 + 便携包）
@@ -150,19 +204,31 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Test · Android (split per ABI)
+    name: Test · Android (${{ matrix.abi }})
     needs: [prepare]
     if: >-
       needs.prepare.outputs.should_build == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'android')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: aarch64
+            rust_target: aarch64-linux-android
+          - abi: armv7
+            rust_target: armv7-linux-androideabi
+          - abi: x86_64
+            rust_target: x86_64-linux-android
     concurrency:
-      group: test-preview-android
+      group: test-preview-android-${{ matrix.abi }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -175,23 +241,31 @@ jobs:
           node scripts/set-version.mjs "$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - uses: ./.github/actions/setup-android-sdk
+        with:
+          cache-read-only: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
+          gradle-cache-key: preview-android-gradle-v1
+          gradle-restore-keys: android-gradle-v1
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: ${{ matrix.rust_target }}
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          key: android-standard
+          prefix-key: preview-rust-v2
+          key: android-standard-${{ matrix.abi }}
+          save-if: ${{ github.event_name != 'workflow_run' }}
       - name: 生成 Android 工程
         run: pnpm tauri android init --ci
-      - name: 编译未签名 APK（按 ABI 分包）
+      - name: 编译未签名 APK（${{ matrix.abi }}）
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          pnpm tauri android build --apk --split-per-abi --target aarch64 armv7 x86_64
+          pnpm tauri android build --apk --split-per-abi --target ${{ matrix.abi }}
           mkdir -p unsigned
           found=0
           for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
@@ -203,24 +277,36 @@ jobs:
           ls -lh unsigned
       - uses: actions/upload-artifact@v7
         with:
-          name: unsigned-android
+          name: unsigned-android-${{ matrix.abi }}
           path: unsigned/*
           if-no-files-found: error
 
   android-tv:
-    name: Test · Android TV (split per ABI)
+    name: Test · Android TV (${{ matrix.abi }})
     needs: [prepare]
     if: >-
       needs.prepare.outputs.should_build == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'android-tv')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: aarch64
+            rust_target: aarch64-linux-android
+          - abi: armv7
+            rust_target: armv7-linux-androideabi
+          - abi: x86_64
+            rust_target: x86_64-linux-android
     concurrency:
-      group: test-preview-android-tv
+      group: test-preview-android-tv-${{ matrix.abi }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -234,25 +320,33 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "HGHUBX_APP_VERSION=$V" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - uses: ./.github/actions/setup-android-sdk
+        with:
+          cache-read-only: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
+          gradle-cache-key: preview-android-gradle-v1
+          gradle-restore-keys: android-gradle-v1
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: ${{ matrix.rust_target }}
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          key: android-tv
+          prefix-key: preview-rust-v2
+          key: android-tv-${{ matrix.abi }}
+          save-if: ${{ github.event_name != 'workflow_run' }}
       - name: 选择 Android TV 配置并生成工程
         run: |
           cp src-tauri/tauri.tv.conf.json src-tauri/tauri.android.conf.json
           pnpm tauri android init --ci
-      - name: 编译未签名 TV APK（按 ABI 分包）
+      - name: 编译未签名 TV APK（${{ matrix.abi }}）
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          pnpm tauri android build --apk --split-per-abi --target aarch64 armv7 x86_64
+          pnpm tauri android build --apk --split-per-abi --target ${{ matrix.abi }}
           mkdir -p unsigned
           found=0
           for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
@@ -264,37 +358,34 @@ jobs:
           ls -lh unsigned
       - uses: actions/upload-artifact@v7
         with:
-          name: unsigned-android-tv
+          name: unsigned-android-tv-${{ matrix.abi }}
           path: unsigned/*
           if-no-files-found: error
 
-  macos:
-    name: Test · macOS (universal dmg)
+  macos-build:
+    name: Test · macOS binary (${{ matrix.target }})
     needs: [prepare]
     if: >-
       needs.prepare.outputs.should_build == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos')
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     concurrency:
-      group: test-preview-macos
+      group: test-preview-macos-${{ matrix.target }}
       cancel-in-progress: true
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
-      - name: 切换至最新 Xcode 27 SDK
-        shell: bash
-        run: |
-          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E '/Xcode_[0-9]+(\.[0-9]+)?\.app$' | sort -V | tail -1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
-          xcodebuild -showsdks
       - name: 读取版本号
         id: ver
         shell: bash
@@ -303,17 +394,82 @@ jobs:
           node scripts/set-version.mjs "$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          key: macos-xcode27
-      - name: 构建（Universal dmg）
-        run: pnpm tauri build --target universal-apple-darwin
+          prefix-key: preview-rust-v2
+          key: macos-${{ matrix.target }}
+          save-if: ${{ github.event_name != 'workflow_run' }}
+      - name: 编译 macOS 二进制（${{ matrix.target }}）
+        run: pnpm tauri build --no-bundle --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-bin-${{ matrix.target }}
+          path: src-tauri/target/${{ matrix.target }}/release/hghubx
+          if-no-files-found: error
+
+  macos:
+    name: Test · macOS (universal dmg)
+    needs: [prepare, macos-build]
+    if: >-
+      needs.prepare.outputs.should_build == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos')
+    concurrency:
+      group: test-preview-macos-bundle
+      cancel-in-progress: true
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - name: 读取版本号
+        id: ver
+        shell: bash
+        run: |
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          node scripts/set-version.mjs "$V"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 下载 arm64 二进制
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-bin-aarch64-apple-darwin
+          path: macos-bins/aarch64-apple-darwin
+      - name: 下载 x86_64 二进制
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-bin-x86_64-apple-darwin
+          path: macos-bins/x86_64-apple-darwin
+      - name: 合并 Universal 二进制并打包 dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/target/universal-apple-darwin/release
+          lipo -create \
+            macos-bins/aarch64-apple-darwin/hghubx \
+            macos-bins/x86_64-apple-darwin/hghubx \
+            -output src-tauri/target/universal-apple-darwin/release/hghubx
+          lipo -info src-tauri/target/universal-apple-darwin/release/hghubx
+          archs="$(lipo -archs src-tauri/target/universal-apple-darwin/release/hghubx)"
+          for arch in arm64 x86_64; do
+            case " $archs " in
+              *" $arch "*) ;;
+              *) echo "::error::Universal binary missing $arch slice ($archs)"; exit 1 ;;
+            esac
+          done
+          chmod +x src-tauri/target/universal-apple-darwin/release/hghubx
+          pnpm tauri bundle --target universal-apple-darwin
       - name: 收集产物
         shell: bash
         run: |
@@ -340,22 +496,18 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
       APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
-      - name: 切换至最新 Xcode 27 SDK
+      - name: 切换并校验 Xcode 27 SDK
         shell: bash
-        run: |
-          LATEST_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E '/Xcode_[0-9]+(\.[0-9]+)?\.app$' | sort -V | tail -1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
-          xcodebuild -showsdks
+        run: bash scripts/select-xcode-27.sh
       - name: 读取版本号
         id: ver
         shell: bash
@@ -364,15 +516,19 @@ jobs:
           node scripts/set-version.mjs "$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
+          prefix-key: preview-rust-v2
           key: ios-xcode27
+          save-if: ${{ github.event_name != 'workflow_run' }}
       - uses: ./.github/actions/setup-ios-project
       - name: 构建并打包 ipa
         shell: bash
@@ -405,8 +561,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -420,15 +578,21 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/install-webkitgtk
         with:
-          cache-key: apt-webkit-ubuntu22-v1
+          cache-key: preview-apt-webkit-ubuntu22-v1
+          restore-keys: apt-webkit-ubuntu22-v1
+          cache-read-only: ${{ github.event_name == 'workflow_run' && 'true' || 'false' }}
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
+          prefix-key: preview-rust-v2
           key: linux
+          save-if: ${{ github.event_name != 'workflow_run' }}
       - name: 构建（deb / rpm）
         run: pnpm tauri build
       - name: 收集产物
@@ -461,8 +625,10 @@ jobs:
       DEVECO_SDK_HOME: /home/runner/harmony/command-line-tools/sdk
       OHOS_HOME: /home/runner/harmony/command-line-tools/sdk/default/openharmony
       OHOS_NDK_HOME: /home/runner/harmony/command-line-tools/sdk/default/openharmony
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      HGHUBX_SKIP_TYPECHECK: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -476,6 +642,8 @@ jobs:
           node scripts/patch-ohos-cargo.mjs
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
       - name: 安装原生构建依赖
         run: |
           sudo rm -rf /var/lib/apt/lists/*
@@ -487,8 +655,8 @@ jobs:
           if [ -f /etc/apt/sources.list ]; then
             sudo sed -i -E 's|https?://[^/[:space:]]+/ubuntu/?|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' /etc/apt/sources.list
           fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
             cmake ninja-build clang libclang-dev pkg-config libssl-dev \
             default-jdk-headless unzip zip jq
       - uses: dtolnay/rust-toolchain@stable
@@ -496,19 +664,20 @@ jobs:
           targets: aarch64-unknown-linux-ohos
       - name: Restore HarmonyOS Command Line Tools 26.0.0.821 cache
         id: ohos-sdk-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/harmony
-          key: ohos-sdk-26.0.0.821-linux-amd64-v1
+          key: preview-ohos-sdk-26.0.0.821-linux-amd64-v1
+          restore-keys: ohos-sdk-26.0.0.821-linux-amd64-v1
       - name: Install HarmonyOS Command Line Tools 26.0.0.821
-        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
+        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true' && steps.ohos-sdk-cache.outputs.cache-matched-key == ''
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           base="https://github.com/ErBWs/ohos-sdk/releases/download/26.0.0.821/ohos-sdk-linux-amd64.tar.gz"
-          curl --fail --location --retry 3 "$base.aa" -o "$work/sdk.aa"
-          curl --fail --location --retry 3 "$base.ab" -o "$work/sdk.ab"
+          curl -sS --fail --location --retry 3 "$base.aa" -o "$work/sdk.aa"
+          curl -sS --fail --location --retry 3 "$base.ab" -o "$work/sdk.ab"
           cat "$work/sdk.aa" "$work/sdk.ab" > "$work/ohos-sdk-linux-amd64.tar.gz"
           rm -f "$work/sdk.aa" "$work/sdk.ab"
           printf '%s  %s\n' \
@@ -517,19 +686,20 @@ jobs:
           mkdir -p "$HARMONY_TOOLS_DIR"
           tar -xzf "$work/ohos-sdk-linux-amd64.tar.gz" -C "$HARMONY_TOOLS_DIR"
       - name: Save HarmonyOS SDK cache
-        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true' && github.event_name != 'workflow_run'
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/harmony
-          key: ohos-sdk-26.0.0.821-linux-amd64-v1
+          key: preview-ohos-sdk-26.0.0.821-linux-amd64-v1
       - name: Restore OHOS Tauri CLI and ohrs cache
         id: ohos-tools-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/.ohos-tools
-          key: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
+          key: preview-ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
+          restore-keys: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
       - name: Install ohrs and richerfu tauri-cli (feat-openharmony)
-        if: steps.ohos-tools-cache.outputs.cache-hit != 'true'
+        if: steps.ohos-tools-cache.outputs.cache-hit != 'true' && steps.ohos-tools-cache.outputs.cache-matched-key == ''
         run: |
           set -euo pipefail
           CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
@@ -541,17 +711,18 @@ jobs:
             --root /home/runner/.ohos-tools \
             --no-default-features --features native-tls
       - name: Save OHOS Tauri CLI and ohrs cache
-        if: steps.ohos-tools-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        if: steps.ohos-tools-cache.outputs.cache-hit != 'true' && github.event_name != 'workflow_run'
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/.ohos-tools
-          key: ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
+          key: preview-ohos-tools-richerfu-00c8756-ohrs-1.5.0-v1
       - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
-          prefix-key: ohos-exp-v1
+          prefix-key: preview-ohos-v2
+          save-if: ${{ github.event_name != 'workflow_run' }}
       - name: 配置 OHOS 交叉编译环境
         run: |
           set -euo pipefail
@@ -583,7 +754,7 @@ jobs:
           ROOT="$(pwd)"
           cargo tauri --version
           ohrs --version
-          pnpm build
+          pnpm run build:web
           cd src-tauri
           cargo tauri ohos init --ci
           if [ -f "$ROOT/scripts/patch-ohos-project.mjs" ]; then
@@ -594,7 +765,7 @@ jobs:
             --ci \
             --target aarch64 \
             --ignore-version-mismatches \
-            --config "{\"build\":{\"beforeBuildCommand\":\"pnpm --dir '${ROOT}' build\"}}"
+            --config '{"build":{"beforeBuildCommand":""}}'
           build_rc=$?
           set -e
           echo "cargo tauri ohos build exited with: $build_rc"
@@ -660,6 +831,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: downloaded
+          pattern: '@(test-release-notes|ready-*|unsigned-*)'
+      - name: Setup JDK 17 for APK signing
+        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'android' || inputs.platforms == 'android-tv'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
       - name: 隔离签名 Android / TV APK 并汇总待发布产物
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
@@ -717,8 +895,80 @@ jobs:
           TEST_SHA: ${{ needs.prepare.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           SELECTED_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.platforms || 'all' }}
+          UPDATE_RELEASE_META: ${{ needs.prepare.outputs.update_release_meta }}
+          IOS_RESULT: ${{ needs.ios.result }}
+          HARMONYOS_RESULT: ${{ needs.harmonyos.result }}
         run: |
           set -euo pipefail
+          NEW_NAMES="$(cd release-assets && printf '%s\n' *)"
+
+          if [ "$SELECTED_PLATFORMS" != "all" ] || [ "$UPDATE_RELEASE_META" != "true" ]; then
+            if ! gh release view test-pre --repo "$REPO" >/dev/null 2>&1; then
+              echo "::error::test-pre 尚未初始化，单平台重编无法创建新 Release，请先运行 platforms=all"
+              exit 1
+            fi
+            # 单平台重编：仅覆盖上传当前平台资产并清理该平台旧版本残留，不移动 test-pre 标签也不覆盖全量说明
+            gh release upload test-pre release-assets/* --clobber --repo "$REPO"
+            case "$SELECTED_PLATFORMS" in
+              windows)    PLATFORM_RE='^HGhubX_.*_(x64-setup\.exe|x64_portable\.zip)$' ;;
+              android)    PLATFORM_RE='^HGhubX_.*_(arm|arm64|x86_64)\.apk$' ;;
+              android-tv) PLATFORM_RE='^HGhubX-TV_.*\.apk$' ;;
+              macos)      PLATFORM_RE='^HGhubX_.*_(universal|arm64)\.dmg$' ;;
+              ios)        PLATFORM_RE='^HGhubX_.*_ios\.ipa$' ;;
+              linux)      PLATFORM_RE='^HGhubX_.*_(amd64\.deb|x86_64\.rpm)$' ;;
+              harmonyos)  PLATFORM_RE='^HGhubX_.*_ohos_arm64_unsigned\.hap$' ;;
+              *)          PLATFORM_RE='' ;;
+            esac
+            if [ -n "$PLATFORM_RE" ]; then
+              OLD_NAMES="$(gh release view test-pre --repo "$REPO" --json assets --jq '.assets[].name')"
+              while IFS= read -r old; do
+                [ -n "$old" ] || continue
+                if printf '%s\n' "$old" | grep -Eq "$PLATFORM_RE" && ! printf '%s\n' "$NEW_NAMES" | grep -Fxq "$old"; then
+                  gh release delete-asset test-pre "$old" --yes --repo "$REPO" || true
+                fi
+              done <<< "$OLD_NAMES"
+            fi
+            if [ "$SELECTED_PLATFORMS" = "ios" ] || [ "$SELECTED_PLATFORMS" = "harmonyos" ]; then
+              CUR_BODY="$(gh release view test-pre --repo "$REPO" --json body --jq '.body')"
+              PATCHED_NOTES="$RUNNER_TEMP/test-pre-backfill-notes.md"
+              rm -f "$PATCHED_NOTES"
+              CUR_BODY="$CUR_BODY" SELECTED_PLATFORMS="$SELECTED_PLATFORMS" PATCHED_NOTES="$PATCHED_NOTES" node -e '
+                const fs = require("node:fs");
+                const body = process.env.CUR_BODY || "";
+                const plat = process.env.SELECTED_PLATFORMS;
+                const marker = "\n## 本次缺失的平台产物";
+                const idx = body.indexOf(marker);
+                if (idx < 0) process.exit(0);
+                const head = body.slice(0, idx).trimEnd();
+                const lines = body.slice(idx + marker.length).split("\n").map((l) => l.trim()).filter(Boolean);
+                const remaining = lines.filter((l) => !l.includes(`\`${plat}\``));
+                if (remaining.length === lines.length) process.exit(0);
+                const next = remaining.length > 0 ? `${head}\n${marker}\n${remaining.join("\n")}\n` : `${head}\n`;
+                fs.writeFileSync(process.env.PATCHED_NOTES, next);
+              '
+              if [ -f "$PATCHED_NOTES" ]; then
+                gh release edit test-pre --repo "$REPO" --notes-file "$PATCHED_NOTES"
+              fi
+            fi
+            exit 0
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/test-pre-release-notes.md"
+          cp downloaded/test-release-notes/test-release-notes.md "$NOTES_FILE"
+          MISSING_LINES=()
+          if [ "$IOS_RESULT" != "success" ]; then
+            MISSING_LINES+=("- iOS（\`ios\`）：本次构建状态为 \`${IOS_RESULT}\`，暂未包含 \`.ipa\` 产物，可手动运行 Test Preview（\`platforms=ios\`）按同一提交补传。")
+          fi
+          if [ "$HARMONYOS_RESULT" != "success" ]; then
+            MISSING_LINES+=("- HarmonyOS（\`harmonyos\`）：本次构建状态为 \`${HARMONYOS_RESULT}\`，暂未包含 \`.hap\` 产物，可手动运行 Test Preview（\`platforms=harmonyos\`）按同一提交补传。")
+          fi
+          if [ "${#MISSING_LINES[@]}" -gt 0 ]; then
+            {
+              printf '\n## 本次缺失的平台产物\n'
+              printf '%s\n' "${MISSING_LINES[@]}"
+            } >> "$NOTES_FILE"
+          fi
+
           if gh release view test-pre --repo "$REPO" >/dev/null 2>&1; then
             if gh api "repos/$REPO/git/refs/tags/test-pre" >/dev/null 2>&1; then
               gh api -X PATCH "repos/$REPO/git/refs/tags/test-pre" -f sha="$TEST_SHA" -F force=true >/dev/null
@@ -726,20 +976,18 @@ jobs:
               gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/test-pre" -f sha="$TEST_SHA" >/dev/null
             fi
             gh release upload test-pre release-assets/* --clobber --repo "$REPO"
-            if [ "$SELECTED_PLATFORMS" = "all" ]; then
-              NEW_NAMES="$(cd release-assets && printf '%s\n' *)"
-              OLD_NAMES="$(gh release view test-pre --repo "$REPO" --json assets --jq '.assets[].name')"
-              while IFS= read -r old; do
-                [ -n "$old" ] || continue
-                if ! printf '%s\n' "$NEW_NAMES" | grep -Fxq "$old"; then
-                  gh release delete-asset test-pre "$old" --yes --repo "$REPO" || true
-                fi
-              done <<< "$OLD_NAMES"
-            fi
+            OLD_NAMES="$(gh release view test-pre --repo "$REPO" --json assets --jq '.assets[].name')"
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
+              if ! printf '%s\n' "$NEW_NAMES" | grep -Fxq "$old"; then
+                gh release delete-asset test-pre "$old" --yes --repo "$REPO" || true
+              fi
+            done <<< "$OLD_NAMES"
             gh release edit test-pre \
               --repo "$REPO" \
+              --target "$TEST_SHA" \
               --title "HGhubX Test Preview (${SHORT_SHA})" \
-              --notes-file downloaded/test-release-notes/test-release-notes.md \
+              --notes-file "$NOTES_FILE" \
               --prerelease \
               --latest=false
           else
@@ -747,7 +995,7 @@ jobs:
               --repo "$REPO" \
               --target "$TEST_SHA" \
               --title "HGhubX Test Preview (${SHORT_SHA})" \
-              --notes-file downloaded/test-release-notes/test-release-notes.md \
+              --notes-file "$NOTES_FILE" \
               --prerelease \
               --latest=false
           fi

@@ -14,9 +14,14 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
   `details`/`posts`、`relatedByVideo`、`actionContext`；视口/手势/动作与界面覆盖层分别位于同目录的
   [`useFeedViewport.ts`](../../src/features/feed/useFeedViewport.ts)、
   [`useFeedTouchGestures.ts`](../../src/features/feed/useFeedTouchGestures.ts)、
+  [`scrubPreviewStore.tsx`](../../src/features/feed/scrubPreviewStore.tsx)、
+  [`feedCache.ts`](../../src/features/feed/feedCache.ts)、
   [`useFeedActions.ts`](../../src/features/feed/useFeedActions.ts)、
+  [`useFeedKeyboard.ts`](../../src/features/feed/useFeedKeyboard.ts)、
+  [`KeyboardShortcutsModal.tsx`](../../src/features/feed/KeyboardShortcutsModal.tsx)、
   [`FeedItemChrome.tsx`](../../src/features/feed/FeedItemChrome.tsx)、
-  [`FeedPlayerShellChrome.tsx`](../../src/features/feed/FeedPlayerShellChrome.tsx)。
+  [`FeedPlayerShellChrome.tsx`](../../src/features/feed/FeedPlayerShellChrome.tsx)、
+  [`PlaybackSettingsPanel.tsx`](../../src/features/feed/PlaybackSettingsPanel.tsx)。
 - [`src/features/feed/useFeedDetails.ts`](../../src/features/feed/useFeedDetails.ts)：
   `detailRequests`、`requestDetail`、`effectiveVideoIds`、`detailsRef`。
 - [`src/features/feed/Panels.tsx`](../../src/features/feed/Panels.tsx) 的
@@ -34,7 +39,7 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
   [`src/shared/model/store.tsx`](../../src/shared/model/store.tsx) 暴露的 `accountGeneration` 与
   [`src/shared/model/accountData.ts`](../../src/shared/model/accountData.ts) 的 `generation`；
   [`src/shared/model/contentPreferences.ts`](../../src/shared/model/contentPreferences.ts) 的 `blockReason`。
-- 切换视频源时，`lineEpoch` 在 `api.sourceState()` 返回新快照后与 `sourceState` 同批推进；`MainTabs` 以活动源 id 作为首页、搜索、分类的 `key`，切源后重新挂载。
+- 切换视频源时，`lineEpoch` 在 `api.sourceState()` 返回新快照后与 `sourceState` 同批推进；`MainTabs` 以活动源 id 作为首页、搜索、分类与「我的」（`Home`/`Search`/`Category`/`Profile`）的 `key`，切源后重新挂载。
 - 后端读取：[`src-tauri/src/api/feed.rs`](../../src-tauri/src/api/feed.rs)、
   [`src-tauri/src/api/video.rs`](../../src-tauri/src/api/video.rs)、
   [`src-tauri/src/api/interact.rs`](../../src-tauri/src/api/interact.rs)、
@@ -68,13 +73,14 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
    在首页被屏蔽时通过 `onBlocked` 跳过，在上下文播放页则关闭面板。
 7. `requestPlay(id, episode)` 的 key 是
    `` `${accountScope}:${lineEpoch}:${id}:${episode}` ``，最多缓存 12 个 Promise。
-   当前集开始播放后，才预取下一集的地址；下一部视频还要先通过详情/标签检查。
+   当前集开始播放后，按 `episodes[curEpIndex + 1]` 预取下一集的地址；下一部视频在开启标签过滤或存在观看历史时严格先做详情/标签校验，仅在 `!filtering && !hasHistory(nextId)` 时并行拉取详情与首集地址。Feed 实例的局部缓存均设有界淘汰（[`feedCache.ts`](../../src/features/feed/feedCache.ts)：`details`/`playUrls`/`hevcUrls` 上限 64 并优先保留当前与邻近条目，`relatedByVideo`/`posts` 上限 16，`checked`/`tagErrors` 通过同步 ref 读取避免每条标签返回都重跑 effect；[`useFeedDetails.ts`](../../src/features/feed/useFeedDetails.ts) 另按 `${accountScope}:${lineEpoch}:${kind}:${id}` 保留轻量 `tagsByKey` 使重量级 `Detail`/`Post` 淘汰后 `effectiveVideoIds` 不偏移、屏蔽门不松动，且滚回已淘汰条目时自动重拉完整详情/帖子）；当 `effectiveVideoIds.length > 60` 且非全屏时以约 21 条滑窗加百分比高度占位保持 `scrollTop === index * clientHeight` 精确对齐。`useFeedViewport` 的全屏/旋转重锚 effect 不再把普通切剧 `index` 放进依赖，避免常规切剧触发 400ms 滚动抑制。
 8. 评论面板使用 `api.comments` 或 `api.postComments`（仅视频开放评论发送，帖子评论只读，
-   不向视频评论接口串写），选集使用当前 `detail.episodes`，
-   详情面板显示作者/标签/相关推荐。桌面端停靠 `desktop-dock-panel`，移动端使用
-   `Sheet`；面板本身不在 Feed 之外维护第二套详情缓存。
-9. 相关推荐只在 `panel === "detail"` 时调用 `api.related`，缓存键是
+   不向视频评论接口串写），选集使用当前 `detail.episodes`（超过 50 集时在 `EpisodesPanel` 顶部按 50 集一段渲染区间胶囊并自动定位当前在播集所在段，倒序切换同步翻转段序与段内顺序），
+   详情面板显示作者/标签/相关推荐（桌面端标题、简介、评论与图文标题启用 `.select-text` 支持鼠标选中与原生右键菜单，相关推荐与关注列表复用共享 [`HorizontalShelf`](../../src/shared/ui/HorizontalShelf.tsx)）。桌面端停靠 `desktop-dock-panel`（流体宽度 `--desktop-dock-w: clamp(360px, 24vw, 480px)`，顶部按能力提供 `详情`/`选集`/`评论` 分段栏一键切换，选集网格 `.desktop-episode-grid` 随容器在 4/5/6 列自适应）；移动端在展开横置折叠屏、三折屏与横屏平板（`data-split-mode="side-third"`）及书本半折（`side-half`）下跨 iOS/Android/HarmonyOS 统一停靠右侧 `.duo-dock-panel`（`clamp(280px, 36%, 390px)` 或右半屏避折痕），在单栏视口与全屏态下使用自适应 `<Sheet variant="companion">`（窄竖屏底部弹层，方屏/中大屏/横屏切换右侧抽屉，完整矩阵见 [viewport-layout.md](viewport-layout.md)）；`FeedItemChrome` 的 `@author`（支持作者主页时）与集数标签在桌面与移动端均可直接点击跳转作者主页或打开选集面板；面板本身不在 Feed 之外维护第二套详情缓存。
+   Feed 键盘快捷键（[`useFeedKeyboard.ts`](../../src/features/feed/useFeedKeyboard.ts)）在打开非输入面板且焦点不在输入控件内时仍保持播控（`Space`/`K`、`←`/`→`、`[`/`]`、`Shift+↑`/`↓`、`M`、`F`、`R`）与面板开关（`C`/`E`/`D`/`Esc`）可用；桌面端同时在 [`App.tsx`](../../src/app/App.tsx) 注册全局导航快捷键（`1–4` 对齐 `DesktopRail` 顺序：首页/分类/我的/排行榜或设置、`/` 搜索）及全局 `?`/`hg:open-shortcuts` 监听，在任意页面均可打开按当前能力裁剪的快捷键清单弹窗（[`KeyboardShortcutsModal.tsx`](../../src/features/feed/KeyboardShortcutsModal.tsx)），在上下文页与栈页（[`InplaceSearch.tsx`](../../src/features/search/InplaceSearch.tsx)）捕获 `/` 就地打开页内搜索而不销毁页面栈。
+9. 相关推荐只在 `panel === "detail"` 或坐姿半折台切至「详情」tab（`seatedDetail`）时调用 `api.related`，缓存键是
    `` `${lineEpoch}:${curId}` ``。它不是首播前的预取，避免和视频地址争网络。
+   在 [`FeedItemChrome`](../../src/features/feed/FeedItemChrome.tsx) 中，非视频图文帖底部「图文详情」路由至 `"article"`（有视频时走 `"detail"`）；在跨平台坐姿半折（`data-split-mode="seated"` / `inner-seated`）下 [`DuoSeatedDeck`](../../src/features/feed/DuoSeatedDeck.tsx) 承接 `"article"` tab 并同步消费 `requestedTab`（无视频时隐藏播控与进度条），其中的 `EpisodesPanel`、`CommentsPanel` 与 `ArticlePanel` 统一启用 `bare` 模式隐藏无效关闭钮（停靠侧栏与底部 `Sheet` 保留 `×`）；侧栏停靠时左侧舞台 `.feed-left-stage` 置 `--feed-sar: 0px` 避免舞台控件重复扣除 `--sar`。
 10. 动作使用 `actionContext = { accountScope, lineEpoch, id, ep, kind }`。
     请求返回后，`actionIsCurrent()` 再比较这五个字段；旧账号/旧线路/旧集数的结果
     不弹 toast、不更新视觉反馈。动作 pending key 也带 `accountScope`。
@@ -98,6 +104,9 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
 
 - [创作者主页](../../src/features/account/User.tsx)按当前登录账号 ID 判断是否为本人；
   本人主页隐藏「关注」，并在处理关注操作前拦截本人目标。其他创作者主页仍可关注或取消关注。
+  在开启指标排序或状态筛选的全量拉取模式（`needsAllWorks`）下，若已展示部分作品而后续分页拉取失败，列表底部通过 `role="alert"` 明确展示失败原因（`worksError`）与「重试」按钮，避免静默截断。
+- [`Feed.tsx`](../../src/features/feed/Feed.tsx) 初始化 `epMap` 与 `resumeRef` 时校验 `videoIds[startIndex] !== undefined`，避免空列表或越界索引写入 `undefined` 键；同时向 `VideoSurface` 提供 `onClearError` 回调（仅在 `isCurrentPlayback()` 为真时清空 `err`），避免播放器恢复后残留过期错误提示。
+- 全局切源浮层与活跃态门控：[`App.tsx`](../../src/app/App.tsx) 以 `overlayOpen = loginOpen || sourceOverlayOpen` 统一控制底层 `StackPage`/`LayerBox` 的活跃态（覆写 `Feed`/`PostDetail` 的 `active`、`aria-hidden` 与左缘返回手势），并在懒加载 `SourceQuickSwitcher`/`SourceManager` 期间展示带 `role="dialog"` 的 `OverlayLoading` 过渡层；[`SourceQuickSwitcher`](../../src/features/settings/SourceQuickSwitcher.tsx) 区分 `api.sourceState()` 加载失败（展示错误与「重试」，不渲染空态）与真实无源状态，并为源列表 `radiogroup` 提供 `ArrowUp`/`ArrowDown`/`Home`/`End` 键盘漫游焦点；[`playbackDiagnostics.ts`](../../src/shared/diagnostics/playbackDiagnostics.ts) 诊断日志错误提示统一走 `tr()` 多语言。
 - `details`/`posts` 是 Feed 实例的局部状态，不是跨应用持久缓存；页面销毁后重新读取。
   这避免把旧标签或旧正文带进新会话，但也意味着返回 Feed 时可能重新请求。
 - 详情读失败不能标记 `checked`，不能把 `tags` 当空数组；启用过滤时不能让播放器抢跑。
@@ -113,7 +122,7 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
   或下层 Feed。
 - 手势 overlay 的挂载只取决于条目是否活跃，不取决于 `playUrl` 是否已解析；否则切集
   过渡期的触摸会被列表原生滚动吃掉（2.2.0 反馈的连划跳视频根因）。
-- 标准版「我的」卡片支持电脑右键、手机长按进入多选，继续点按切换选择，并可通过批量栏「全选」选中当前分栏全量记录（含未滚入视口的分页）；收藏页逐项取消收藏，历史页按选中范围调用 `clearHistory()` 或 `removeHistory()` 删除记录。批量操作需确认，切换收藏/历史或视频/帖子会清空选择；
+- 标准版「我的」卡片支持电脑右键、手机长按进入多选，同时在「我的收藏」与「观看历史」工具栏均提供显式「管理」/「完成」切换钮进入或退出批量多选（无需依赖右键/长按），继续点按切换选择，并可通过批量栏「全选」选中当前分栏全量记录（含未滚入视口的分页）；收藏页逐项取消收藏，历史页按选中范围调用 `clearHistory()` 或 `removeHistory()` 删除记录，并在非空「观看历史」工具栏提供显式「清空」入口（先弹确认弹窗且「取消」在前，确认后调用 `clearHistory()` 并保留收藏）。「我的收藏」与「观看历史」均配备基于已加载本地缓存与快照（`viewVideoCache`/`viewPostCache`）的即时本地筛选框（不触发额外网络请求；若 `favoritesKnown=false` 或存在未加载条目则明确提示「仅筛选已加载条目」，严禁误显「还没有收藏」）。批量操作需确认，切换收藏/历史或视频/帖子会清空选择与筛选词；
   收藏部分失败时保留失败项供重试，未选中的观看记录和收藏互不影响。批量取消收藏在开始时捕获
   `accountGeneration` 与 `actionRevision`；每项请求前后都校验二者，线路/代理事件或组件卸载会使修订号失效，
   随即停止未发送项并抑制旧批次的错误、完成状态与 toast。账号代次检查独立于组件重挂载，避免 cleanup
@@ -130,26 +139,27 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
 - 排行榜读取（`api_rank`）直接委托激活源插件的 `rank` 方法，受 `capabilities.catalog.rankings` 门控，保持 `{ type, items: RankItem[] }` 契约不变。
 - 搜索页热搜榜读取（`api_search_hot`）直接委托激活源插件的 `searchHot` 方法；前端 [`src/features/search/Search.tsx`](../../src/features/search/Search.tsx) 使用单行左右紧凑布局（序号 + 单行省略标题 + 右对齐热度文本 + 右箭头），移动端无卡片底色、宽屏（`>= 560px`）保持双列紧凑卡片。
 - 搜索页热门题材/标签读取（`api_hot_tags`）直接委托激活源插件的 `hotTags` 方法，受 `capabilities.catalog.tags` 门控；前端 [`src/features/search/SearchTags.tsx`](../../src/features/search/SearchTags.tsx) 严格保留 `api.hotTags()` 返回集合与顺序，不混入全量 `api.tags()`，屏蔽过滤与每批 `BATCH_SIZE = 10` 个「换一批」均只在该热门集合内生效。
-- 搜索页复位（[`src/features/search/Search.tsx`](../../src/features/search/Search.tsx)）：提交查询后，点底栏当前「搜索」tab 与点输入框右侧 X 等效，统一清空查询与结果、回到热搜/历史态并滚回顶部；底栏触发不重新聚焦输入框，避免大屏单手操作时软键盘再次弹出。全局搜索与栏目内搜索共用同款胶囊输入框及内嵌清空按钮，保留各自的清空和聚焦行为。
+- 搜索页复位（[`src/features/search/Search.tsx`](../../src/features/search/Search.tsx)）：提交查询后，点底栏当前「搜索」tab 与点输入框右侧 X 等效，统一清空查询与结果、回到热搜/历史态并滚回顶部；底栏触发不重新聚焦输入框，避免大屏单手操作时软键盘再次弹出。全局搜索与栏目内搜索共用同款胶囊输入框及内嵌清空按钮，保留各自的清空和聚焦行为；[`SearchHistory`](../../src/features/search/SearchHistory.tsx) 在「清空」旁提供显式「管理」/「完成」切换以展示单条历史删除角标，同时保留长按与右键入口。
 - 标签视频列表（`api_tag_videos`）向激活源 `tagVideos` 透传 `{ tag, page, size, sort }`（标准版与 TV 端标签页默认按需传 `"latest"`，切换指标或明确请求时按对应方式处理）。
-- 标签聚合页（`TagsPage`）顶部提供「置顶标签」板块；长按标签 600ms 切换置顶，再次长按取消，点击仍进入对应标签结果页。置顶项保存到内容偏好 `pinnedTags`（最多 24 个，按最近置顶优先），刷新或重启后保留；普通点按不会误置顶，横向拖动超过 10px 会取消长按。置顶板内的标签只显示名称，不使用高亮边框；分类分组内的已置顶标签保留高亮外框，但不再追加 pin 图标。分类分组经 [`src/features/discover/useNonEmptyTags.ts`](../../src/features/discover/useNonEmptyTags.ts) 的 `loadTagDirectory` 采用与作者目录一致的缓存模式：首次进入在渲染前按并发 6 过滤确认无作品标签（未直出 `video_count` 时探测 `api.tagVideos(name, 1, 1)`，视频为 0 且当前源开启 `capabilities.posts` 时再查 `api.postTag(name, 1, 1)` 保留纯图文标签；探测失败按「未知不是空」保留，同时过滤空分组），全量探测完成后按 `${sourceId}:${lineEpoch}` 写入 `STORAGE_KEYS.tagsCache`（`hghubx_tags_cache_v1`），后续进入直接复用缓存不闪烁；点击右上角「刷新」强制重新拉取并全量重探（刷新期间保留现有列表，失败不清空缓存）。搜索页热门标签不受影响。
+- 标签聚合页（`TagsPage`）与作者目录页（[`AuthorsPage`](../../src/features/authors/AuthorsPage.tsx)）顶部均提供本地即时筛选输入框（[`LocalSearchInput`](../../src/shared/ui/LocalSearchInput.tsx)）与显式「管理」/「完成」单点置顶/关注模式（与既有 600ms 长按入口并存），仅在已加载标签或作者中收窄展示而不触发远程搜索，原有页头搜索与 `/` 页内搜索保持不变；`TagsPage` 在未输入筛选词时于顶部提供「置顶标签」板块；长按标签 600ms 切换置顶，再次长按取消，点击仍进入对应标签结果页。置顶项保存到内容偏好 `pinnedTags`（最多 24 个，按最近置顶优先），刷新或重启后保留；普通点按不会误置顶，横向拖动超过 10px 会取消长按。置顶板内的标签只显示名称，不使用高亮边框；分类分组内的已置顶标签保留高亮外框，但不再追加 pin 图标。分类分组经 [`src/features/discover/useNonEmptyTags.ts`](../../src/features/discover/useNonEmptyTags.ts) 的 `loadTagDirectory` 采用与作者目录一致的缓存模式：首次进入在渲染前按并发 6 过滤确认无作品标签（未直出 `video_count` 时探测 `api.tagVideos(name, 1, 1)`，视频为 0 且当前源开启 `capabilities.posts` 时再查 `api.postTag(name, 1, 1)` 保留纯图文标签；探测失败按「未知不是空」保留，同时过滤空分组），全量探测完成后按 `${sourceId}:${lineEpoch}` 写入 `STORAGE_KEYS.tagsCache`（`hghubx_tags_cache_v1`），后续进入直接复用缓存不闪烁；点击右上角「刷新」强制重新拉取并全量重探（刷新期间保留现有列表，失败不清空缓存）。搜索页热门标签不受影响。
 - 标签结果页（`TagPage`）标题栏右侧提供同一置顶开关：pin 占原搜索按钮槽位，与左侧标签图标垂直居中对齐；未置顶和已置顶都使用同款圆形强调底，仅针尖朝向不同（未置顶斜向、置顶后针尖向下）。原搜索图标与页脚搜索入口已移出该页，从首页视频标签、详情页标签等直接进入时也能置顶。
-- 图文帖子列表（[`src/features/posts/Posts.tsx`](../../src/features/posts/Posts.tsx) 的 `PostsPage`）先调用 `api.postCategories()` 获取可选帖子分类胶囊，过滤 `route === "all"` 或名为「全部」的伪分类，并在标准版图文帖子页隐藏「AI 原创」分栏，不影响其他视频分类。页头保留主标题，不显示加载统计副标题；只剩一个分类时直接展示内容，不渲染分栏栏位，多个分类仍可切换。加载和错误反馈仍在列表内。分类就绪后默认选中首个保留的分类，而不是全量列表；只有存在选中分类时才请求 `api_post_category(route, ...)`，不再调用 `api.posts()`。点击当前分类不会取消选中；列表滚动容器统一复用 [`src/shared/ui/hooks/useTabSwipe.ts`](../../src/shared/ui/hooks/useTabSwipe.ts) 支持触摸与鼠标横向滑动切换相邻分类（左滑下一个、右滑上一个），锁定主轴并抑制尾随 click，纵向滚动不受影响。数据和其他分栏名称由当前激活视频源提供，客户端不内置站点分类 slug 或网页解析器。
+- 图文帖子列表（[`src/features/posts/Posts.tsx`](../../src/features/posts/Posts.tsx) 的 `PostsPage`）先调用 `api.postCategories()` 获取可选帖子分类胶囊，过滤 `route === "all"` 或名为「全部」的伪分类，并在标准版图文帖子页隐藏「AI 原创」分栏，不影响其他视频分类。当 `api.postCategories()` 请求失败时保留 `categoriesErr` 展示错误提示与「重试」按钮，不伪装成「暂无帖子分类」空态。页头保留主标题，不显示加载统计副标题；只剩一个分类时直接展示内容，不渲染分栏栏位，多个分类仍可切换。加载和错误反馈仍在列表内。分类就绪后默认选中首个保留的分类，而不是全量列表；只有存在选中分类时才请求 `api_post_category(route, ...)`，不再调用 `api.posts()`。点击当前分类不会取消选中；列表滚动容器统一复用 [`src/shared/ui/hooks/useTabSwipe.ts`](../../src/shared/ui/hooks/useTabSwipe.ts) 支持触摸与鼠标横向滑动切换相邻分类（左滑下一个、右滑上一个），锁定主轴并抑制尾随 click，纵向滚动不受影响。数据和其他分栏名称由当前激活视频源提供，客户端不内置站点分类 slug 或网页解析器。
 - 分页列表（频道页、图文列表、专题/标签详情、关注/创作者作品与全局/栏目搜索）统一使用 [`src/shared/lib/useAutoLoadMore.ts`](../../src/shared/lib/useAutoLoadMore.ts)（`IntersectionObserver` + 滚动位置检查）在接近底部哨兵时自动加载下一页，正常态不再展示手动「加载更多」按钮；开启标签屏蔽时同样保持上滑自动加载，仅当连续 2 页过滤后均无可见条目（`AUTO_LOAD_EMPTY_PAGE_LIMIT = 2`）才暂停自动续载并显示手动「加载更多」兜底按钮，点击手动加载或调整筛选会重置计数。
   频道、图文列表、专题、标签、关注/创作者作品与全局/栏目搜索的「加载更多」共用次级按钮样式，保留各页的居中或通栏布局。
-- 视频卡片（[`src/shared/ui/cards.tsx`](../../src/shared/ui/cards.tsx) 的 `WaterfallCard` 与 `RowCard`）在海报左上角按「原创」「热播」「新片」（`new_at` 72 小时窗口）「完结」（`is_finished`）顺序显示角标，与右上角评分保持间距不遮挡；集数状态位于海报底部遮罩左侧（与播放量同排）：完结视频显示「全 N 集」（N 优先取 `total_episodes`，缺失时回退 `episode_count`），未完结仍显示现有的更新集数文案。「我的」页 `MediaCard` 不再重复显示绿色「已完结」封面标签，每张卡只保留一个左上角角标，并按当前分类切换：「未看完」中使用蓝色「未看 N 集」，「连载中」中使用「更新至 N 集」，「已完结」中使用「全 N 集」，`全部` 中按完结状态显示「更新至 N 集」或「全 N 集」；观看位置与进度继续由卡片左下角进度行表达。
+- 视频卡片（[`src/shared/ui/cards.tsx`](../../src/shared/ui/cards.tsx) 的 `WaterfallCard` 与 `RowCard`）在海报左上角按「原创」「热播」「新片」（`new_at` 72 小时窗口）顺序显示角标，与右上角评分保持间距不遮挡；集数与完结状态位于海报底部遮罩左侧（与播放量同排）：完结视频（`is_finished`）显示「全 N 集」（N 优先取 `total_episodes`，缺失时回退 `episode_count`）或「已完结」，未完结仍显示现有的更新集数文案。「我的」页 `MediaCard` 不再重复显示绿色「已完结」封面标签，每张卡只保留一个左上角角标，并按当前分类切换：「未看完」中使用蓝色「未看 N 集」，「连载中」中使用「更新至 N 集」，「已完结」中使用「全 N 集」，`全部` 中按完结状态显示「更新至 N 集」或「全 N 集」；观看位置与进度继续由卡片左下角进度行表达。
 - 封面备选回退（[`src/shared/api/api.ts`](../../src/shared/api/api.ts) 的 `coverCandidates`、[`src/shared/ui/ui.tsx`](../../src/shared/ui/ui.tsx) 的 `Img` 与 [`src/tv/ui.tsx`](../../src/tv/ui.tsx) 的 `TvCoverImg`）：视频源可在 `VideoCard`、`Detail`、`RankItem`、`Post`、`TopicCard` 返回可选 `cover_fallbacks` 数组；主地址加载失败时按序去重切换备选封面（无更多备选后标准版对末位候选再重试一次，全部失败才回退到占位），客户端与 Rust 壳不硬编码任何站点或 CDN 域名。
-- 标准版「我的」收藏与观看历史保持原有网格列数；滚动容器接近底部哨兵（提前 300px）时
-  每次扩展 12 项，不再显示「加载更多」按钮。收藏页不再提供与下拉重复的「刷新收藏」按钮，下拉刷新提示块位于收藏列表区域顶部（`[data-favorite-refresh-region]`），手势触发限定在收藏列表区域内，资料卡区域下拉不触发刷新。
-- 标准版「我的 → 收藏 → 视频」默认显示全部收藏并保持收藏顺序（按添加顺序）；右上角单个筛选图标展开「观看状态」菜单，提供「未看完」「连载中」「已完结」三个可以重叠的分类：`未看完` 显示所有 `最新集数 - 已看到集数 > 0` 的收藏，不管它已完结还是连载中（例如 10 集完结视频看到第 2 集即显示「未看 8 集」，从未看过则从第 1 集起算）；`连载中` 显示所有未完结收藏，即使其中还有未看集数；`已完结` 显示所有已完结收藏。三者均按 `updated_at`/`last_ep_at`/`created_at` 的最新更新时间倒序，时间相同按原收藏顺序稳定排序；选择分类后菜单收起，筛选胶囊内显示当前分类与数量；再次点击胶囊只收起/展开菜单，不回退筛选。要回到默认「我的收藏 / 视频 / 全部收藏」，再次点击底部「我的」导航（与搜索 tab 的复位手势一致），同时回到页面顶部。「视频 N」「帖子 N」显示该类型收藏总数，菜单中的「未看完 N」「连载中 N」「已完结 N」显示当前分类计数（同一部可同时计入未看完与连载中/已完结），底部「已显示 X / Y 项本机记录」的 Y 跟随当前分类结果，因此与对应计数一致。进入收藏视频页后按每批最多 6 部渐进补齐全部收藏详情以统计分类，未知详情不会被猜成未完结、已完结或未看完；默认态详情加载失败时提示分类计数可能不完整，筛选态则提示筛选结果可能不完整。播放列表随之按当前筛选顺序传给 Feed；同一激活期间已刷新的条目不重复请求，旧卡片与观看断点保留，刷新失败不将旧集数当空数据，离开页面或切线后丢弃在途结果。
+- 竖版封面自适应缩放（[`src/shared/ui/coverFit.ts`](../../src/shared/ui/coverFit.ts)、[`src/shared/ui/ui.tsx`](../../src/shared/ui/ui.tsx)、[`src/shared/ui/cards.tsx`](../../src/shared/ui/cards.tsx)、[`src/features/feed/VideoDetailsPanel.tsx`](../../src/features/feed/VideoDetailsPanel.tsx)、[`src/features/account/Profile.tsx`](../../src/features/account/Profile.tsx)、[`src/styles/ios.css`](../../src/styles/ios.css)、[`src/tv/ui.tsx`](../../src/tv/ui.tsx)、[`src/tv/LibraryCard.tsx`](../../src/tv/LibraryCard.tsx)、[`src/tv/SearchPage.tsx`](../../src/tv/SearchPage.tsx)、[`src/tv/DetailPage.tsx`](../../src/tv/DetailPage.tsx) 与 [`src/tv/tv.css`](../../src/tv/tv.css)）：全端（标准版桌面/移动及独立 Android TV 版）竖版海报容器在不改变外框尺寸、圆角与角标位置的前提下，于封面加载后按 `naturalWidth / naturalHeight > 1.1`（`WIDE_COVER_ASPECT_THRESHOLD`）自动将横版封面切换为 `data-cover-fit="contain"`（前景等比完整缩放居中、同图柔光模糊铺底，并仅在首图解码完成后挂载铺底避免重复请求），竖版与近方图保持满框 `cover`；同时维护最多 600 条内存 `URL → 是否横图` 缓存以消除列表复用闪烁。横向容器（专题卡、TV 图文宽卡、TV 焦点背景、播放页底图与帖子视频舞台）保持默认 `cover`。
+- 标准版「我的」收藏与观看历史保持自适应海报网格；滚动容器接近底部哨兵（提前 300px）时
+  每次扩展 12 项（桌面端首屏默认展示 24 项），不再显示「加载更多」按钮。移动端「我的」页在顶部（`scrollTop <= 1`）支持整页（`.ios-page-body`）触摸下拉刷新（非批量管理模式，收藏与观看历史双 tab 均可用；下拉时通过 `translate3d` 整体下移页面内容并在顶部展开 `[data-favorite-pull-indicator]` 刷新指示区，同步账号并刷新当前列表与「继续观看」，松开后平滑回弹且抑制误点卡片）；桌面端（`!isMobile`）停用鼠标拖拽下拉刷新，改为在收藏工具栏提供显式「刷新」按钮（`[data-favorite-refresh-button]`），并紧凑化宽屏顶栏与单行资料卡。
+- 标准版「我的 → 收藏 → 视频」默认显示全部收藏并保持收藏顺序（按添加顺序）；右上角单个筛选按钮展开「收藏筛选」菜单（`aria-label="收藏筛选"`；桌面端为浮层菜单，移动端改由 Portal 底部 `Sheet` 承载且各选项不小于 `44px`），包含两个独立取交集的分组：「观看状态」（「不限」「未看完」「已看完」）与「连载状态」（「不限」「连载中」「已完结」），底部提供「完成」按钮。其中「未看完」匹配 `最新集数 - 已看到集数 > 0`（从未看过按第 1 集起算，显示「未看 N 集」）；「连载中」与「已完结」按作品完结状态区分。启用筛选后按 `updated_at`/`last_ep_at`/`created_at` 最新更新时间倒序，时间相同按原收藏顺序稳定排序；在菜单内切换选项后菜单保持展开以便组合选择，点击「完成」、再次点击筛选按钮或按 `Escape` 收起。存在激活筛选时胶囊显示「筛选 N」（激活维度数，完整摘要写入 `aria-label`）；可在菜单内把对应分组切回「不限」重置，或再次点击底部「我的」导航一键复位并回到页面顶部（与搜索 tab 复位手势一致）。「视频 N」显示当前观看状态筛选下的连载总数（`seriesCounts.all`），「帖子 N」显示帖子收藏总数，菜单各选项附带对应分组计数，底部「已显示 X / Y 项本机记录」的 Y 跟随当前组合筛选结果。进入收藏视频页后按每批最多 6 部渐进补齐全部收藏详情以统计分类，未知详情不会被猜成未完结、已完结或未看完；默认态详情加载失败时提示分类计数可能不完整，筛选态则提示筛选结果可能不完整。播放列表随之按当前筛选顺序传给 Feed；同一激活期间已刷新的条目不重复请求，旧卡片与观看断点保留，刷新失败不将旧集数当空数据，离开页面或切线后丢弃在途结果。
 - 图文详情（[`src/features/posts/Posts.tsx`](../../src/features/posts/Posts.tsx) 的
-  `PostDetail`）区分「换帖子/账号」与「仅线路代次变化」：`hg:line-changed`/`hg:proxy-changed`
+  `PostDetail`）通过 `.post-detail-media` 按视口形态自适应媒体区高度（窄竖屏 `min(48dvh, 420px)`、矮横屏 `min(68dvh, 340px)`、`medium`/`expanded` 居中 `960px` 正文列配圆角 `min(52dvh, 480px)`），在桌面端于正文下方内联渲染评论区（`data-post-comments-inline`），移动端使用自适应 `<Sheet variant="companion">`（窄竖屏底部弹层，方屏/平板与横屏变为右侧抽屉）；同时区分「换帖子/账号」与「仅线路代次变化」：`hg:line-changed`/`hg:proxy-changed`
   （自动选线切换、保存代理）推进 `lineEpoch` 时，只有 `id`/`accountScope` 变化才清空重置；
   仅 `lineEpoch` 变化保留已显示的 `post`、正文与滚动位置，后台重拉 `api_post` 与
   `api_post_playback`，播放地址解析失败保留旧地址不清空。否则整页回加载态会卸载播放器
   portal，视频从 0 重播（issue #165）。
-- 图文详情的正文仅在正文内容或安全模式改变时重新清洗。渲染时复用同一个
-  `dangerouslySetInnerHTML` 属性对象；滚动更新「阅读进度」以及刷新得到同一正文时不替换
+- 图文详情（`PostDetail`）与图文面板（[`Panels.tsx`](../../src/features/feed/Panels.tsx) 的 `ArticlePanel`）的正文仅在正文内容或安全模式改变时重新清洗。渲染时均通过 `useMemo` 复用同一个
+  `dangerouslySetInnerHTML` 属性对象；`PostDetail` 的 2px「阅读进度」条在 `rAF` 内直接以 ref 更新 `transform: scaleX(...)` 与 `aria-valuenow`（滚动期间不触发 `PostDetail`/`Player` 重渲染），刷新得到同一正文时不替换
   图片节点，避免懒加载图片反复消失、重载和撑开布局（issue #165）。
 - 图文正文链接拦截（[`src/shared/lib/html.ts`](../../src/shared/lib/html.ts) 的 `handleArticleClick` / `parseInternalVideoId` / `normalizeInternalVideoUri`、`PostDetail` 与 `ArticlePanel`）：`store.tsx` 启动/切线读取 `boot().base` 后同步 `setSiteOrigin`，点击正文 `<a>` 时仅放行并入栈站内 `feed` 播放页的内部链接（统一格式 `hg://video/{id}`，或匹配当前源声明的 `activeSource.links.videoIdPathPattern` 且命中 `activeSiteOrigin` / `activeSource.origins` 同源校验），其余外链与非规范路径仍交 `api.openUrl` 打开（失败回退剪贴板）。
 - 播放页状态提示（上下划切集、剧集边界、上下划切集开关、屏幕锁定/解锁、双击暂停的当前集提示）统一带 `tag="playback-hint"`（`Feed.tsx`、`FeedPlayerShellChrome.tsx`、`useFeedTouchGestures.ts` 与 `useFeedViewport.ts`）；`store.tsx` 的
@@ -160,27 +170,34 @@ Feed 负责列表播放页的条目位置、详情/帖子读取、标签门、�
   滚轮/触控板纵向滚动转为单步 `stepDir`，避免浏览器原生纵向滚动直接切到下一部剧。
 - 桌面底部控制栏、右侧箭头、键盘 ↑↓ 与滚轮共用切换判定（#361）。切集按视频源提供的选集顺序，
   允许集号不连续；选集面板倒序只改变展示。不支持选集的源或成功返回空列表的源按视频切换。
-  窗口模式关闭「上下划切集」时切换视频；开启时只在已确认到达首／末集时才切换视频。
-  多集全屏保持剧内切换，首／末集不跨剧。需要选集但列表尚未取得，或当前集不在返回的列表时，保留当前视频。
+  窗口模式关闭「上下划切集」时切换视频；开启时只在已确认到达首/末集时才切换视频。
+  多集全屏保持剧内切换，首/末集不跨剧。需要选集但列表尚未取得，或当前集不在返回的列表时，保留当前视频。
 - 列表滑动的待定索引只有在原滚动容器仍可见、尺寸与目标内容均未改变、且未进入全屏过渡时才提交。
+  程序化切滑（`useFeedViewport.ts` 的 `go(delta)` 调用 `scrollTo({ behavior: "smooth" })`）同时维护目标收敛守卫：若 iOS WKWebView 的 `snap-mandatory` 与平滑滚动冲突导致滚动停顿在半屏位置（未越过 50% 阈值且不再派发 `scroll` 事件），在滚动静默 260ms（首帧无事件 550ms、最长 900ms 封顶）且容器仍激活未缩放/未全屏/未变高时直接对齐目标整数页并提交索引，到达目标、进入全屏、尺寸变化或卸载时立即清理守卫。
   点击「全屏」保留按钮所在的已激活条目，旋转和退出全屏重新校准列表像素位置，不切剧。
-- 详情/选集双栏抽屉滑动与横屏旋转态（[`src/features/feed/PanelSwipeArea.tsx`](../../src/features/feed/PanelSwipeArea.tsx)、[`src/features/feed/FeedPlayerShellChrome.tsx`](../../src/features/feed/FeedPlayerShellChrome.tsx)、[`src/index.css`](../../src/index.css)、[`src/styles/video-details.css`](../../src/styles/video-details.css)）：`PanelSwipeArea` 接入 `rotated`（并兜底检测 `.fs-landscape` 祖先）把 90° 顺时针旋转舞台的屏幕位移换算回面板局部坐标（`dx = rawDy, dy = -rawDx`），锁定主轴方向、横向切 tab 时 `preventDefault()` 并抑制尾随 click，`touchcancel` 中止手势不误切；右侧横屏抽屉传 `allowPullDownClose={!landscapeStage}` 防止顶部下滑误关。在 `.fs-landscape` 下 Chromium 按物理轴评估 `overscroll-behavior` 与单轴 `overflow-*-hidden`，因此 `.fs-landscape .scroll-x` 与 `.fs-landscape .current-video-tags` 对调为 `overscroll-behavior-x: auto; overscroll-behavior-y: contain`，且不给 `.scroll-y`/`.scroll-x` 加反轴 `overflow-*-hidden`，确保详情滚到「相关推荐」后仍可流畅回滑且横向轮播正常。
+- 详情/选集双栏抽屉滑动与横屏旋转态（[`src/features/feed/PanelSwipeArea.tsx`](../../src/features/feed/PanelSwipeArea.tsx)、[`src/features/feed/FeedPlayerShellChrome.tsx`](../../src/features/feed/FeedPlayerShellChrome.tsx)、[`src/index.css`](../../src/index.css)、[`src/styles/video-details.css`](../../src/styles/video-details.css)）：`PanelSwipeArea` 接入 `rotated`（并兜底检测 `.fs-landscape` 祖先）把 90° 顺时针旋转舞台的屏幕位移换算回面板局部坐标（`dx = rawDy, dy = -rawDx`），锁定主轴方向、横向切 tab 时 `preventDefault()` 并抑制尾随 click，`touchcancel` 中止手势不误切；凡处于右侧抽屉形态（`useSideDrawer = landscapeStage || sheetMode !== "bottom"`）统一传 `allowPullDownClose={!useSideDrawer}` 防止顶部下滑误关。在 `.fs-landscape` 下 Chromium 按物理轴评估 `overscroll-behavior` 与单轴 `overflow-*-hidden`，因此 `.fs-landscape .scroll-x` 与 `.fs-landscape .current-video-tags` 对调为 `overscroll-behavior-x: auto; overscroll-behavior-y: contain`，且不给 `.scroll-y`/`.scroll-x` 加反轴 `overflow-*-hidden`，确保详情滚到「相关推荐」后仍可流畅回滑且横向轮播正常。
+- 播放设置与内容伴随弹层布局、材质及安全区契约（[`src/features/feed/PlaybackSettingsPanel.tsx`](../../src/features/feed/PlaybackSettingsPanel.tsx)、[`src/shared/ui/ios/overlays.tsx`](../../src/shared/ui/ios/overlays.tsx)、[`src/styles/ios.css`](../../src/styles/ios.css)、[`src/styles/viewport-layout.css`](../../src/styles/viewport-layout.css)、[`src/styles/video-details.css`](../../src/styles/video-details.css)）：`PlaybackSettingsPanel`（「播放设置」）采用 12 列自适应快捷磁贴网格（`.playback-quick-grid`，按 `data-tile-count` 消除末行孤格）、紧凑同行「画面尺寸」分段器（`.playback-setting-fit-row`，仅 `<= 339px` 超窄视口切换 `width: 100%` 通栏双格，不使用半行右偏折行或 `:has()`）与 7 档一体胶囊槽「倍速」（`.playback-rate-pills`），可选 `onOpenHandoff` 直接在 `.playback-settings-list` 末尾渲染同宽卡片式按钮 `.playback-handoff-btn`（不再外挂独立底栏）；未分层业务样式（如 `video-details.css`）不得覆写 `.ios-dialog` 的 `background`，统一由 `ios.css` `@layer components` 控制高遮蔽毛玻璃与无模糊平台实色回退（`--ios-glass-solid: var(--p-bg)`，使内部 `--p-s1` 磁贴与设置分组保持一级卡片对比并消除 16:9 视频黑边透底切缝）；伴随弹层（`<Sheet variant="companion">`）在窄竖屏走底部 `Sheet`（由外层 `.ios-overlay` 唯一扣除 `--sab`），在矮横屏、方屏折叠与平板走右侧抽屉 `.is-side-drawer`/`.is-landscape-drawer`（`width: min(380px, 56%)`，由 `.ios-dialog` 唯一扣除安全区，见 [viewport-layout.md](viewport-layout.md)），内部滚动体不再重复叠加 `--native-sab` / `env(safe-area-inset-bottom)`；自带内部滚动区的弹层根节点统一标记 `data-sheet-body=""` 以锁定外框滚动并固定标题栏。
 - 帖子与评论时间戳归一化（[`src/shared/lib/time.ts`](../../src/shared/lib/time.ts) 与 [`src/features/posts/postData.ts`](../../src/features/posts/postData.ts)）：`formatTimestamp` 仅接受 `2000-01-01` 至 `Date.now() + 5 分钟` 窗口内的有效日历时间，对 Unix 秒/毫秒、ISO-8601（含带空格时区偏移）、无时区本地日期时间、中文年月日、RFC-2822 与「N小时后」等未来相对文案均拒绝未来时间；`formatPostTime` 跳过未来 `publish_time` 自动回退 `created_at` 或隐藏无效占位。
-- 弹出菜单与滑动手势交互守卫：全部 5 个弹出菜单（[`VideoSortMenu`](../../src/shared/ui/VideoSortMenu.tsx)、[`WorkStatusMenu`](../../src/features/account/WorkStatusMenu.tsx)、[`TagStatusMenu`](../../src/features/discover/TagStatusMenu.tsx)、[`Profile`](../../src/features/account/Profile.tsx) 收藏筛选菜单、[`PlayerControls`](../../src/features/playback/PlayerControls.tsx) 桌面倍速菜单）展开期间均注册 `registerOverlayBack` 并在 `document` 捕获阶段以 `stopImmediatePropagation()` 处理 `Escape`（被 `inert` 遮盖时不抢占，[`useInlinePlayerFullscreen`](../../src/features/playback/useInlinePlayerFullscreen.tsx) 在存在展开的 `[role="menu"]` 时优先让菜单收起再退出全屏），避免 `Escape` 或安卓返回键穿透退页/退全屏；[`useTabSwipe`](../../src/shared/ui/hooks/useTabSwipe.ts)、[`useRankSwipe`](../../src/features/search/useRankSwipe.ts)、[`PanelSwipeArea`](../../src/features/feed/PanelSwipeArea.tsx) 与 `Profile` 收藏下拉刷新在新的 `touchstart`/`pointerdown` 开始时立即清除上一次滑动遗留的 click 抑制窗口，`touchcancel` 统一中止手势而不提交切换或刷新。
-- 桌面与移动版面及控件一致性（[`src/styles/ios.css`](../../src/styles/ios.css)、[`src/app/shell/DesktopChrome.tsx`](../../src/app/shell/DesktopChrome.tsx)、[`src/features/category/Category.tsx`](../../src/features/category/Category.tsx)、[`src/features/settings/Settings.tsx`](../../src/features/settings/Settings.tsx)）：`.ios-page` 按容器单位限宽 `clamp(720px, 92cqi, 960px)` 并去掉 `.ios-page-body` 非对称 `scrollbar-gutter`，保证桌面 1280px 列表与「我的」页统一 5 列对齐；分类页横向片架由 `ShelfRow` 统一承载（移动端通栏延展至屏幕边缘，桌面端提供右/左边缘渐隐与悬停左右翻页按钮），宽屏快捷入口收敛为单行均分；桌面侧栏在二级钻取页保留来源 tab 的 `is-ancestor` 高亮，根级「设置」「排行榜」隐藏冗余返回键；设置分组标题带图标与实时状态摘要，弹出菜单选中态满足 WCAG AA（≥ 4.5:1）对比度；「线路」「代理访问」「视频源」和设置内使用条款的关闭按钮共用 44px `ios-icon-button`。
+- 弹出菜单与滑动手势交互守卫：全部 5 个弹出菜单（[`VideoSortMenu`](../../src/shared/ui/VideoSortMenu.tsx)、[`WorkStatusMenu`](../../src/features/account/WorkStatusMenu.tsx)、[`TagStatusMenu`](../../src/features/discover/TagStatusMenu.tsx)、[`Profile`](../../src/features/account/Profile.tsx) 收藏筛选菜单、[`PlayerControls`](../../src/features/playback/PlayerControls.tsx) 桌面倍速菜单）展开期间均注册 `registerOverlayBack` 并在 `document` 捕获阶段以 `stopImmediatePropagation()` 处理 `Escape`（被 `inert` 遮盖时不抢占，[`useInlinePlayerFullscreen`](../../src/features/playback/useInlinePlayerFullscreen.tsx) 在存在展开的 `[role="menu"]` 时优先让菜单收起再退出全屏），避免 `Escape` 或安卓返回键穿透退页/退全屏；[`useTabSwipe`](../../src/shared/ui/hooks/useTabSwipe.ts)（[`useRankSwipe`](../../src/features/search/useRankSwipe.ts) 亦委托于此）、[`PanelSwipeArea`](../../src/features/feed/PanelSwipeArea.tsx) 与 `Profile` 收藏下拉刷新（仅在顶拉激活期动态绑定非被动 `touchmove` 并在 `blur`/`visibilitychange` 时复位）在新的 `touchstart`/`pointerdown` 开始时立即清除上一次滑动遗留的 click 抑制窗口，`touchcancel` 统一中止手势而不提交切换或刷新。
+- 桌面与移动版面及控件一致性（[`src/styles/ios.css`](../../src/styles/ios.css)、[`src/shared/ui/ui.tsx`](../../src/shared/ui/ui.tsx)、[`src/shared/ui/HorizontalShelf.tsx`](../../src/shared/ui/HorizontalShelf.tsx)、[`src/app/shell/DesktopChrome.tsx`](../../src/app/shell/DesktopChrome.tsx)、[`src/features/category/Category.tsx`](../../src/features/category/Category.tsx)、[`src/features/settings/Settings.tsx`](../../src/features/settings/Settings.tsx)）：`.ios-page` 采用通栏滚动体与对称水平边距并按页面类型设置分层内容上限（默认 `1720px`、排行榜 `1120px` 兼桌面双列 `.ios-rank-grid`、图文详情 `960px`、设置 `1380px`）；横向片架统一由 `HorizontalShelf` 承载（支持 `Shift+滚轮` 横滑、边缘渐隐与悬停/聚焦翻页按钮），桌面端目录、搜索、专题、标签与「我的」加载态采用 3:4 比例骨架屏（`PosterGridSkeleton`/`ShelfSkeleton`），标签聚合页、作者目录与搜索历史在保留触屏长按的基础上补齐桌面悬停操作钮、右键快捷入口与移动端显式「管理/完成」单点模式；弹窗头栏、破坏性确认、排序/收藏筛选弹出菜单统一经 `DialogHeader`、`ConfirmDialog` 与视口自适应 Portal 菜单（移动端收藏筛选使用底部 `Sheet`）承载，弹出菜单与主题控件满足 WCAG AA（≥ 4.5:1）对比度；桌面侧栏在二级钻取页保留来源 tab 的 `is-ancestor` 高亮，根级「设置」「排行榜」隐藏冗余返回键。
   设置内弹窗复用共享操作按钮；「内容屏蔽」「隐藏无标签视频」采用标准设置行，下方仍单独管理屏蔽标签。
-- 标准版设置分为「通用」「播放」「内容偏好」「视频源与连接」「存储与缓存」「诊断与日志」「更新与关于」。
+- 标准版设置分为「通用」「语言」「播放」（移动端另含「播放控件」）「内容偏好」「视频源」「局域网互联」「网络与安全」「存储与缓存」「诊断与日志」「更新与关于」。
   「视频源」管理已安装的源，「播放线路」切换当前源可用的线路；网络诊断和播放日志统一在「诊断与日志」。
   首页、Feed、帖子、标签和收藏的「管理屏蔽标签」直达「内容偏好」，自动展开分组、滚动并聚焦分组按钮。
+  「局域网互联」（[`LanInterconnect.tsx`](../../src/features/settings/LanInterconnect.tsx)、[`src/features/settings/lan/LanSpace.tsx`](../../src/features/settings/lan/LanSpace.tsx)、[`LanActionDock.tsx`](../../src/features/settings/lan/LanActionDock.tsx)、[`LanFallbackSheet.tsx`](../../src/features/settings/lan/LanFallbackSheet.tsx)、[`LanPeerMenu.tsx`](../../src/features/settings/lan/LanPeerMenu.tsx)）统一替代旧版「连接 TV」与「手机同步」，按不变量 14 在桌面端、移动端与 Android TV（[`TvLanInterconnect.tsx`](../../src/tv/TvLanInterconnect.tsx)、[`src/tv/lan/LanSpace.tsx`](../../src/tv/lan/LanSpace.tsx)）全端采用「互联空间」视图：本机居中（点击名称直接改名，显示在线状态与 IP）、周围同心轨道按内圈已配对在线/外圈附近设备排布节点（超过 6 台、窄屏或 `h <= 520` 矮横屏受限高约束放不下圆轨时自动退化为紧凑列表，离线已配对设备置于下方弱化行），已连接时呈现连线高亮与精简双卡「动作坞」（「传视频源」「同步数据」，断开/取消配对收于节点菜单「⋯」，「画质与线路偏好」与「覆盖同名冲突源」收于更多选项）；二维码/连接码/手动连接/图片识别收起至次级入口「找不到设备？」（移动端 `Sheet`、桌面 `Modal`，TV 右侧保留紧凑二维码卡与手动连接键），「允许已配对设备随时连接」后台开关置于空间底部（默认关闭），权限受限/隔离提示仅在出错或超时未发现设备时呈现。全平台宽设置容器（`>= 760px`）在右侧直接内嵌展示，已连接且容器宽 `>= 620px`（`@container lan-root (min-width: 620px)`）时呈「空间｜动作坞」双栏，独立打开时经 `<Sheet variant="dialog">` 在窄竖屏走底部弹层、`medium`/`expanded` 原地升级 `760px` 居中模态框（零卸载，见 [viewport-layout.md](viewport-layout.md)），设置搜索保留「连接 TV」「手机同步」「TV」「QR」同义词；同时在「视频源」管理页（[`SourceManager.tsx`](../../src/features/settings/SourceManager.tsx)）提供「局域网互传」、在无源引导页（[`SourceOnboarding.tsx`](../../src/app/startup/SourceOnboarding.tsx)）提供「局域网接收」快捷入口（桌面与移动端均可见），移动端「我的」顶栏「扫一扫」（[`TvQrSyncModal.tsx`](../../src/features/settings/TvQrSyncModal.tsx)）扫描 v2 局域网二维码时自动委派至「局域网互联」。
+  跨设备「播放接力」（[`LanHandoffModal.tsx`](../../src/features/settings/LanHandoffModal.tsx)/[`TvHandoffModal.tsx`](../../src/tv/TvHandoffModal.tsx)）：标准版桌面在 [`FeedItemChrome.tsx`](../../src/features/feed/FeedItemChrome.tsx) 信息条、移动端在 [`FeedPlayerShellChrome.tsx`](../../src/features/feed/FeedPlayerShellChrome.tsx) 传入 [`PlaybackSettingsPanel.tsx`](../../src/features/feed/PlaybackSettingsPanel.tsx) 列表内同宽卡片（`.playback-handoff-btn`）、图文详情在 [`Posts.tsx`](../../src/features/posts/Posts.tsx) `PostDetail`，以及 Android TV 在 [`DetailPage.tsx`](../../src/tv/DetailPage.tsx)（`detail-actions`）与 [`PlayerPage.tsx`](../../src/tv/PlayerPage.tsx) 播放菜单均提供「投送到其他设备」入口（全端统一在离线示例源下隐藏），捕获 `{ sourceId, kind, id, title, ep, positionSecs }` 经 `lan_send_handoff` 投送；接收端在 [`App.tsx`](../../src/app/App.tsx)/[`TvApp.tsx`](../../src/tv/TvApp.tsx) 全局监听 `hg:lan-handoff` 并弹出「收到来自 {name} 的播放接力」提示，已安装目标源时点击「立即播放」先无竞态激活对应视频源再定位到指定剧集与秒数，未安装时提示「对方分享的视频源尚未安装」并提供「先去局域网互联接收视频源」直达入口。
   「视频源」的导入与订阅工具栏、「播放线路」的检测，以及扫码与配对操作沿用统一按钮；扫码保留深色取景背景。
   「视频源」批量管理与「订阅清单」共用同款复选框，保留原生复选语义和整行点击。选中待移除的源用危险色标记，
   选中待导入的订阅站点用普通强调色标记。
   「下载地址」与「查看日志保存位置」共用可键盘展开的折叠行，地址和路径仅在展开后显示。
   「发现新版本」将发布说明的标题、列表和常用行内格式渲染为应用内文本，不执行说明中的 HTML，也不改变「前往下载」入口。
 
+- Android TV 浏览、详情与搜索界面契约：[`src/tv/HomePage.tsx`](../../src/tv/HomePage.tsx) 在片架上方渲染随聚焦卡片更新的 `.tv-spotlight` 焦点展示区，确保首行片架完整落于 720p/1080p/4K 首屏内；[`src/tv/LibraryCard.tsx`](../../src/tv/LibraryCard.tsx) 与 [`src/tv/ui.tsx`](../../src/tv/ui.tsx) 展示观看进度条（`.tv-card-progress`）与续播位置，[`src/tv/LibraryPage.tsx`](../../src/tv/LibraryPage.tsx) 空态提供「去首页看看」引导入口；[`src/tv/SearchPage.tsx`](../../src/tv/SearchPage.tsx) 在目录同步完成后隐藏同步徽章，仅在同步中或失败时展示进度/错误与「重试同步」；[`src/tv/DetailPage.tsx`](../../src/tv/DetailPage.tsx) 收敛操作行为「播放/继续观看」「收藏/取消收藏」「完整简介」（简介溢出时显示）「屏蔽标签」，选集格统一固定为 `5rem` 高并保持多行标题截断不撑高。
 - 标准版首页未启用视频源时，[「导入视频源」](../../src/app/startup/SourceOnboarding.tsx)的导入区下方提供
-  醒目的「导入遇到问题？」入口，交由系统打开项目的 GitHub Issues 列表；打开失败时尝试复制该地址，
-  不改变导入、订阅或设置状态。[「关于 HGhubX」](../../src/features/settings/Settings.tsx)保留项目仓库入口。
+  醒目的「导入遇到问题？」入口，打开项目的 GitHub Issues 列表；导入页和
+  [「关于 HGhubX」](../../src/features/settings/Settings.tsx)均提供「加入 TG 反馈群」。
+  两个固定 HTTPS 地址均交由系统打开；打开失败时尝试复制相应地址，不改变导入、订阅或设置状态。
+  [「关于 HGhubX」](../../src/features/settings/Settings.tsx)保留项目仓库入口。
 
 ## 验证命令
 
@@ -192,8 +209,7 @@ pnpm test:post-flicker
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
 
-`test:smoke` 当前包含 `api-loading`、`channel-autoload-badges`、`storage-migration`、`line-selection`、
-`diagnostic-copy`、`ui-feedback`、`home-controls`、`account-sync` 与 `i18n`。账号切换期间批量取消收藏的
+`test:smoke`（完整清单见 `scripts/test-smoke.mjs`）覆盖 `api-loading`、`channel-autoload-badges`、`home-refresh-toast`、`storage-migration`、`line-selection`、`diagnostic-copy`、`ui-feedback`、`home-controls`、`playback-lock`、`mobile-orientation`、`duo-layout`、`picture-enhancement`、`favorite-cache`、`cross-origin-redirect`、`error-boundary`、`ui-resilience`、各类滑切/复位/排序/作者/标签/评论回归、`account-sync`、`favorite-status-counts` 与 `i18n`。账号切换期间批量取消收藏的
 fixture 位于 `scripts/test-account-sync-empty-state.mjs`；需要单独运行时可执行
 `node scripts/test-account-sync-empty-state.mjs`。浏览器 fixture 使用 mock Tauri IPC 且阻断外部请求，
 不能证明真实上游的正文结构或账号接口；真实接口变化需要另加网络隔离的 fixture 或手动验证。
