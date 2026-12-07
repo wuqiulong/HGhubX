@@ -6,6 +6,7 @@ import { exitApp } from "../shared/lib/appLifecycle";
 import { runBack, subscribeNativeBack, syncOhosBackIntercept, useHasBackConsumer } from "../shared/lib/back";
 import { useEdgeSwipeBack } from "../shared/ui/hooks/useEdgeSwipeBack";
 import { usePendingDeepLink } from "../shared/lib/deepLink";
+import { installAndroidBrowserFetchBridge } from "../shared/lib/sourceBrowserFetch";
 import { usePendingSourceFile, type PendingSourceFile } from "../shared/lib/sourceFileImport";
 import { LiveSourceTransferProgress, SourceTransferSpinner } from "../shared/ui/SourceTransferProgressCard";
 import { AppProvider, usePreferences, useSourceState, useToast } from "../shared/model/store";
@@ -15,7 +16,8 @@ import { formatI18nList, formatNamedError, N_, tr, useLocale } from "../shared/i
 import { Button } from "../shared/ui/ios/controls";
 import { DialogHeader, Modal, ToastHost } from "../shared/ui/ui";
 import ErrorBoundary from "../shared/ui/ErrorBoundary";
-import { initAutoLine } from "../shared/network/autoLine";
+import { notifySourceChanged } from "../shared/lib/sourceEvents";
+import { initAutoLine, setAutoLineSupported } from "../shared/network/autoLine";
 
 const DesktopWindowBar = lazy(() => import("./shell/DesktopWindowBar").then((module) => ({ default: module.DesktopWindowBar })));
 const ResizeHandles = lazy(() => import("./shell/ResizeHandles"));
@@ -132,8 +134,7 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
           return;
         }
         close();
-        window.dispatchEvent(new CustomEvent("hg:line-changed"));
-        window.dispatchEvent(new CustomEvent("hg:source-changed"));
+        notifySourceChanged();
         toast(
           res.failed.length > 0
             ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
@@ -144,8 +145,7 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
         return;
       }
       close();
-      window.dispatchEvent(new CustomEvent("hg:line-changed"));
-      window.dispatchEvent(new CustomEvent("hg:source-changed"));
+      notifySourceChanged();
       toast(tr("common.importedV", res.summary.name, res.summary.version), "ok");
       onImported();
     } catch (e) {
@@ -187,8 +187,7 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
         return;
       }
       close();
-      window.dispatchEvent(new CustomEvent("hg:line-changed"));
-      window.dispatchEvent(new CustomEvent("hg:source-changed"));
+      notifySourceChanged();
       toast(
         res.failed.length > 0
           ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
@@ -238,9 +237,9 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
             {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
             <LiveSourceTransferProgress kind="import" active={busy} />
             <div className="flex gap-2 pt-1">
-              <Button disabled={busy} onClick={close} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[13px] text-on pressable">{file ? tr("common.close") : tr("common.cancel")}</Button>
+              <Button variant="secondary" disabled={busy} onClick={close} className="flex-1 h-9 rounded-(--r-ctl) text-[13px] pressable">{file ? tr("common.close") : tr("common.cancel")}</Button>
               {(!file || canImportFile) && (
-                <Button disabled={busy || !!readError || (!canImportFile && !input)} onClick={() => void confirmImport()} className="flex-1 h-9 rounded-(--r-ctl) brand-grad text-[13px] font-semibold text-on-primary pressable disabled:opacity-50">
+                <Button variant="primary" disabled={busy || !!readError || (!canImportFile && !input)} onClick={() => void confirmImport()} className="flex-1 h-9 rounded-(--r-ctl) brand-grad text-[13px] font-semibold text-on-primary pressable disabled:opacity-50">
                   {busy ? (
                     <span className="inline-flex items-center justify-center gap-1.5">
                       <SourceTransferSpinner size="sm" tone="on-primary" />
@@ -288,6 +287,8 @@ function SourceGate() {
 
   useEffect(() => watchUpdateChecks(checkAppUpdateInBackground), []);
 
+  useEffect(() => installAndroidBrowserFetchBridge(), []);
+
   useEffect(() => {
     const onResize = () => setWide(window.innerWidth >= 600);
     window.addEventListener("resize", onResize);
@@ -299,11 +300,15 @@ function SourceGate() {
     (sourceState !== null && Boolean(sourceState.activeSourceId));
   const showPreSource = sourceState !== null && sourceState !== "unsupported" && (!readyForApp || settingsOpen);
 
+  const autoLineSupported =
+    readyForApp && (sourceState === "unsupported" || Boolean(activeSource?.capabilities.lines));
+
   useEffect(() => {
-    if (readyForApp && (sourceState === "unsupported" || activeSource?.capabilities.lines)) {
+    setAutoLineSupported(autoLineSupported);
+    if (autoLineSupported) {
       initAutoLine();
     }
-  }, [readyForApp, sourceState, activeSource?.capabilities.lines]);
+  }, [autoLineSupported]);
 
   const hasBackConsumer = useHasBackConsumer();
   const settingsLayerRef = useRef<HTMLDivElement>(null);

@@ -12,6 +12,7 @@ import { ILink, IScan, ISettings, Logo } from "../../shared/ui/icons";
 import { formatI18nList, formatNamedError, N_, tr } from "../../shared/i18n";
 import { pasteText } from "../../shared/lib/clipboard";
 import { buildDemoOfflinePackageJson } from "../../shared/lib/demoSource";
+import { notifySourceChanged } from "../../shared/lib/sourceEvents";
 import { LiveSourceTransferProgress, SourceTransferSpinner } from "../../shared/ui/SourceTransferProgressCard";
 
 const DIRECT_PASTE_IMPORT_BYTES = 64 * 1024;
@@ -42,8 +43,7 @@ export default function SourceOnboarding({
   const fileRef = useRef<HTMLInputElement>(null);
 
   const notify = () => {
-    window.dispatchEvent(new CustomEvent("hg:line-changed"));
-    window.dispatchEvent(new CustomEvent("hg:source-changed"));
+    notifySourceChanged();
     onChanged();
   };
 
@@ -214,7 +214,12 @@ export default function SourceOnboarding({
             <span className="text-[15px] font-bold text-on">HGhubX</span>
           </div>
         )}
-        <Button onClick={onOpenSettings} aria-describedby={updateDescription} className={`${isMobile ? "min-h-11" : "h-9"} px-3.5 rounded-(--r-ctl) bg-s2 text-[13px] text-on inline-flex items-center gap-1.5 pressable`}>
+        <Button
+          variant={isMobile ? "secondary" : undefined}
+          onClick={onOpenSettings}
+          aria-describedby={updateDescription}
+          className={isMobile ? "min-h-11 px-3.5 rounded-(--r-ctl) text-[13px] inline-flex items-center gap-1.5 pressable" : "h-9 px-3.5 rounded-(--r-ctl) bg-s2 text-[13px] text-on inline-flex items-center gap-1.5 pressable"}
+        >
           <span className="relative inline-flex"><ISettings size={15} /><AppUpdateDot descriptionId={updateDescription} /></span>
           <span>{tr("nav.settings")}</span>
         </Button>

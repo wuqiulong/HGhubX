@@ -322,6 +322,76 @@ if (existsSync(manifestPath)) {
       fail(manifestPath, "Android 独立源站浏览 Activity 声明与预期范围不一致");
     }
 
+    const sourceBrowserFetchService = [
+      '<service',
+      '    android:name=".SourceBrowserFetchService"',
+      '    android:exported="false"',
+      '    android:process=":source_browser_fetch" />',
+    ];
+    const legacyFetchService = [
+      '<service',
+      '    android:name=".SourceBrowserFetchService"',
+      '    android:exported="false"',
+      '    android:process=":source_browser" />',
+    ];
+    const existingFetchService = matches(
+      updatedManifest,
+      /<service\b[^>]*\sandroid:name\s*=\s*["'](?:\.|com\.hghubx\.app\.)SourceBrowserFetchService["'][^>]*\/?>/g,
+    );
+    if (existingFetchService.length === 0) {
+      const closing = matches(updatedManifest, /<\/application\s*>/g);
+      if (closing.length !== 1) fail(manifestPath, "无法定位 Android 应用结束标签");
+      const at = closing[0].index;
+      updatedManifest = updatedManifest.slice(0, at) + "    " +
+        sourceBrowserFetchService.join("\n        ") + "\n    " + updatedManifest.slice(at);
+    } else if (existingFetchService.length === 1 &&
+        existingFetchService[0][0].replace(/\s+/g, " ") === legacyFetchService.join(" ").replace(/\s+/g, " ")) {
+      const at = existingFetchService[0].index;
+      updatedManifest = updatedManifest.slice(0, at) +
+        sourceBrowserFetchService.join("\n        ") +
+        updatedManifest.slice(at + existingFetchService[0][0].length);
+    } else if (existingFetchService.length !== 1 ||
+        existingFetchService[0][0].replace(/\s+/g, " ") !== sourceBrowserFetchService.join(" ").replace(/\s+/g, " ")) {
+      fail(manifestPath, "Android 独立源站取页服务声明与预期范围不一致");
+    }
+
+    const sourceBrowserFetchActivity = [
+      '<activity',
+      '    android:name=".SourceBrowserFetchActivity"',
+      '    android:exported="false"',
+      '    android:process=":source_browser_fetch"',
+      '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"',
+      '    android:theme="@style/Theme.hghubx" />',
+    ];
+    const legacyFetchActivity = [
+      '<activity',
+      '    android:name=".SourceBrowserFetchActivity"',
+      '    android:exported="false"',
+      '    android:process=":source_browser"',
+      '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"',
+      '    android:theme="@style/Theme.hghubx" />',
+    ];
+    const existingFetchActivity = matches(
+      updatedManifest,
+      /<activity\b[^>]*\sandroid:name\s*=\s*["'](?:\.|com\.hghubx\.app\.)SourceBrowserFetchActivity["'][^>]*\/?>/g,
+    );
+    if (existingFetchActivity.length === 0) {
+      const closing = matches(updatedManifest, /<\/application\s*>/g);
+      if (closing.length !== 1) fail(manifestPath, "无法定位 Android 应用结束标签");
+      const at = closing[0].index;
+      updatedManifest = updatedManifest.slice(0, at) + "    " +
+        sourceBrowserFetchActivity.join("\n        ") + "\n    " + updatedManifest.slice(at);
+    } else if (existingFetchActivity.length === 1 &&
+        existingFetchActivity[0][0].replace(/\s+/g, " ") === legacyFetchActivity.join(" ").replace(/\s+/g, " ")) {
+      const at = existingFetchActivity[0].index;
+      updatedManifest = updatedManifest.slice(0, at) +
+        sourceBrowserFetchActivity.join("\n        ") +
+        updatedManifest.slice(at + existingFetchActivity[0][0].length);
+    } else if (existingFetchActivity.length !== 1 ||
+        existingFetchActivity[0][0].replace(/\s+/g, " ") !== sourceBrowserFetchActivity.join(" ").replace(/\s+/g, " ")) {
+      fail(manifestPath, "Android 独立源站取页交互 Activity 声明与预期范围不一致");
+    }
+
     // Standard Android only: enable native Picture-in-Picture and preserve WebView across PiP resizes.
     const mainActivities = matches(
       updatedManifest,
@@ -474,6 +544,7 @@ class MainActivity : TauriActivity() {
   private var bgResumeToken = 0
   private val mediaDispatcherToken = Any()
   private lateinit var pipHelper: PictureInPictureHelper
+  private lateinit var browserFetchClient: BrowserFetchClient
 
   private fun currentWebView(): WebView? {
     return (backWebView?.takeIf { it.isAttachedToWindow }
@@ -1030,6 +1101,18 @@ class MainActivity : TauriActivity() {
         false
       }
     }
+
+    @JavascriptInterface
+    fun browserFetch(payloadJson: String): Boolean {
+      if (isFinishing || isDestroyed || !::browserFetchClient.isInitialized) return false
+      return browserFetchClient.browserFetch(payloadJson)
+    }
+
+    @JavascriptInterface
+    fun clearBrowserFetch(sourceId: String) {
+      if (isFinishing || isDestroyed || !::browserFetchClient.isInitialized) return
+      browserFetchClient.clearBrowserFetch(sourceId)
+    }
   }
 
   private fun attachWebViewBridges(webView: WebView) {
@@ -1198,6 +1281,9 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     ++bgResumeToken
+    if (::browserFetchClient.isInitialized) {
+      browserFetchClient.onHostResumed()
+    }
     findViewById<View>(android.R.id.content)?.let { pushDynamicColor(it) }
     webViewKeptResumedForPip = false
     pipExitedAwaitingResume = false
@@ -1226,11 +1312,12 @@ class MainActivity : TauriActivity() {
     // background playback is active.
     val inPip = inNativePip || (::pipHelper.isInitialized && pipHelper.isInPipMode(this))
     val keepForAutoPip = !inPip && ::pipHelper.isInitialized && pipHelper.shouldAutoEnterPip()
-    if ((inPip || keepForAutoPip || backgroundPlayActive) && !isFinishing && !isDestroyed) {
+    val keepForBrowserFetch = ::browserFetchClient.isInitialized && browserFetchClient.isInteractiveVisible()
+    if ((inPip || keepForAutoPip || backgroundPlayActive || keepForBrowserFetch) && !isFinishing && !isDestroyed) {
       if (inPip || keepForAutoPip) webViewKeptResumedForPip = true
       val wv = currentWebView()
       try { wv?.onResume() } catch (_: Throwable) {}
-      if (!inPip && !keepForAutoPip && backgroundPlayActive) {
+      if (!inPip && !keepForAutoPip && !keepForBrowserFetch && backgroundPlayActive) {
         scheduleBackgroundResume()
       }
     }
@@ -1287,6 +1374,9 @@ class MainActivity : TauriActivity() {
     if (::pipHelper.isInitialized) {
       pipHelper.release(this)
     }
+    if (::browserFetchClient.isInitialized) {
+      browserFetchClient.destroy()
+    }
     MediaPlaybackService.clearActionDispatcher(mediaDispatcherToken)
     if (!isChangingConfigurations) {
       MediaPlaybackService.clear(applicationContext)
@@ -1324,6 +1414,17 @@ class MainActivity : TauriActivity() {
       dispatchMediaAction(action, null, null)
     }
     pipHelper.register(this)
+    browserFetchClient = BrowserFetchClient(
+      activity = this,
+      webViewProvider = { currentWebView() },
+      allowInteractive = true,
+      onInteractiveHidden = {
+        if (!isFinishing && !isDestroyed && !backgroundPlayActive && !inNativePip &&
+            !webViewKeptResumedForPip && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+          try { currentWebView()?.onPause() } catch (_: Throwable) {}
+        }
+      },
+    )
     MediaPlaybackService.setActionDispatcher(mediaDispatcherToken) { action, positionMs, deltaMs ->
       dispatchMediaAction(action, positionMs, deltaMs)
     }
@@ -1395,6 +1496,13 @@ class MainActivity : TauriActivity() {
       readFileSync(generatedSourceBrowser, "utf8") !== readFileSync(sourceBrowserHelper, "utf8")) {
     copyFileSync(sourceBrowserHelper, generatedSourceBrowser);
   }
+  const sourceBrowserFetchHelper = join(root, "src-tauri", "android", "SourceBrowserFetchBridge.kt");
+  const generatedSourceBrowserFetch = join(dirname(appActivityPath), "SourceBrowserFetchBridge.kt");
+  if (!existsSync(sourceBrowserFetchHelper)) fail(sourceBrowserFetchHelper, "缺少 Android 独立源站取页桥接模块");
+  if (!existsSync(generatedSourceBrowserFetch) ||
+      readFileSync(generatedSourceBrowserFetch, "utf8") !== readFileSync(sourceBrowserFetchHelper, "utf8")) {
+    copyFileSync(sourceBrowserFetchHelper, generatedSourceBrowserFetch);
+  }
   // Also accept projects already generated with previous versions of this bridge.
   const previousPatchedHashes = new Set([
     "52a0435284e8cd76196b4e73ab2f8394f041675f7736af31e6c083aae4e72c31",
@@ -1423,6 +1531,8 @@ class MainActivity : TauriActivity() {
     "8338da44e902d394776f29b5d5c47a2f6bd003baa33c70d11411c6556c4e4148",
     "011c301be7c78470d05e65c2c1574eb486bccced975e6acdf008b075f5f607b7",
     "79cc6dd3f3ed92b788195596c6e96acb52650199c73001846eda1f5efbc5eac2",
+    "10d1a148c3c4723548ba40573d065030786b97411f37f34e1967a61fa310c24d",
+    "3366bb51ecb75cac5d8bf29708efd7a3fe8993caba694d966ed6c2aefed229e1",
   ]);
   if (![templateActivity, patchedActivity].some((expected) => normalize(expected) === normalized) &&
       !previousPatchedHashes.has(createHash("sha256").update(normalized).digest("hex"))) {

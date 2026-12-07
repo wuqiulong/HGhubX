@@ -219,7 +219,12 @@ function parseHttpsTarget(rawUrl: string): ParsedHttpsTarget | null {
     }
   }
   const authority: string = rest.slice(0, authorityEnd);
-  if (authority.length === 0 || authority.indexOf('@') >= 0) {
+  if (
+    authority.length === 0 ||
+    authority.indexOf('@') >= 0 ||
+    authority.indexOf('\\\\') >= 0 ||
+    /\\s/.test(authority)
+  ) {
     return null;
   }
   if (authority.indexOf('[') >= 0 || authority.indexOf(']') >= 0) {
@@ -758,6 +763,893 @@ export async function openSourceBrowserModal(
 }
 `;
 
+const BROWSER_FETCH_SHEET_ETS = `import { ComponentContent, UIContext } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
+import window from '@ohos.window';
+
+export interface BfNavigatePayload {
+  sourceId: string;
+  url: string;
+  allowedOrigins: string[];
+  cookiesJson: string;
+  title: string;
+}
+
+export interface BfEvalPayload {
+  sourceId: string;
+  script: string;
+}
+
+export interface BfSetVisiblePayload {
+  sourceId: string;
+  visible: boolean;
+  title: string;
+}
+
+export interface BfCookiesPayload {
+  sourceId: string;
+  url: string;
+}
+
+class ParsedBfUrl {
+  readonly scheme: string;
+  readonly host: string;
+  readonly port: number;
+
+  constructor(scheme: string, host: string, port: number) {
+    this.scheme = scheme;
+    this.host = host;
+    this.port = port;
+  }
+}
+
+class AvoidInsets {
+  readonly topPx: number;
+  readonly bottomPx: number;
+
+  constructor(topPx: number, bottomPx: number) {
+    this.topPx = topPx;
+    this.bottomPx = bottomPx;
+  }
+}
+
+export class BfNavResult {
+  readonly nativeUrl: string;
+  readonly status: number;
+  readonly loadSeq: number;
+  readonly loadError: string | null;
+
+  constructor(nativeUrl: string, status: number, loadSeq: number, loadError: string | null) {
+    this.nativeUrl = nativeUrl;
+    this.status = status;
+    this.loadSeq = loadSeq;
+    this.loadError = loadError;
+  }
+}
+
+export class BfEvalResult {
+  readonly nativeUrl: string;
+  readonly status: number;
+  readonly value: string | null;
+  readonly loadSeq: number;
+  readonly userCancelled: boolean;
+  readonly loadError: string | null;
+
+  constructor(
+    nativeUrl: string,
+    status: number,
+    value: string | null,
+    loadSeq: number,
+    userCancelled: boolean,
+    loadError: string | null,
+  ) {
+    this.nativeUrl = nativeUrl;
+    this.status = status;
+    this.value = value;
+    this.loadSeq = loadSeq;
+    this.userCancelled = userCancelled;
+    this.loadError = loadError;
+  }
+}
+
+function bfParseUrl(raw: string): ParsedBfUrl | null {
+  const trimmed: string = raw.trim();
+  const m: RegExpExecArray | null = /^([a-zA-Z][a-zA-Z0-9+.-]*):\\/\\/([^\\/\\\\?#\\s]+)/.exec(trimmed);
+  if (m === null) {
+    return null;
+  }
+  if (m[0].length < trimmed.length) {
+    const nextCh: string = trimmed.charAt(m[0].length);
+    if (nextCh !== '/' && nextCh !== '?' && nextCh !== '#') {
+      return null;
+    }
+  }
+  const scheme: string = m[1].toLowerCase();
+  const authority: string = m[2];
+  if (
+    authority.includes('@') ||
+    authority.includes('[') ||
+    authority.includes(']') ||
+    authority.includes('\\\\')
+  ) {
+    return null;
+  }
+  const colonIdx: number = authority.indexOf(':');
+  let host: string = authority;
+  let port: number = scheme === 'https' ? 443 : 80;
+  if (colonIdx >= 0) {
+    if (colonIdx === 0 || authority.indexOf(':', colonIdx + 1) >= 0) {
+      return null;
+    }
+    host = authority.slice(0, colonIdx);
+    const portStr: string = authority.slice(colonIdx + 1);
+    if (!/^\\d{1,5}$/.test(portStr)) {
+      return null;
+    }
+    const p: number = Number.parseInt(portStr, 10);
+    if (!Number.isFinite(p) || p <= 0 || p > 65535) {
+      return null;
+    }
+    port = p;
+  }
+  host = host.toLowerCase().replace(/\\.+$/, '');
+  if (host.length === 0) {
+    return null;
+  }
+  return new ParsedBfUrl(scheme, host, port);
+}
+
+function bfIsBlockedHost(host: string): boolean {
+  if (
+    host === 'localhost' || host.endsWith('.localhost') ||
+    host === 'local' || host.endsWith('.local') ||
+    host === 'internal' || host.endsWith('.internal') ||
+    host === 'home.arpa' || host.endsWith('.home.arpa') ||
+    host.includes(':')
+  ) {
+    return true;
+  }
+  const parts: string[] = host.split('.');
+  if (parts.length === 1 && (/^\\d+$/.test(parts[0]) || /^0x[0-9a-f]+$/.test(parts[0]))) {
+    return true;
+  }
+  if (parts.length === 4) {
+    const o: number[] = [0, 0, 0, 0];
+    let allDigits: boolean = true;
+    for (let i: number = 0; i < 4; i++) {
+      const part: string = parts[i];
+      if (/^0x[0-9a-f]+$/.test(part)) {
+        return true;
+      }
+      if (!/^\\d+$/.test(part)) {
+        allDigits = false;
+        break;
+      }
+      if (part.length > 3 || (part.length > 1 && part.startsWith('0'))) {
+        return true;
+      }
+      const n: number = Number.parseInt(part, 10);
+      if (n < 0 || n > 255) {
+        return true;
+      }
+      o[i] = n;
+    }
+    if (allDigits) {
+      if (o[0] === 198 && (o[1] === 18 || o[1] === 19)) return false;
+      if (o[0] === 0 || o[0] === 10 || o[0] === 127) return true;
+      if (o[0] === 169 && o[1] === 254) return true;
+      if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
+      if (o[0] === 192 && o[1] === 168) return true;
+      if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return true;
+      if (o[0] >= 224) return true;
+    }
+  }
+  return false;
+}
+
+function bfOriginMatches(target: ParsedBfUrl, entry: string): boolean {
+  const trimmed: string = entry.trim().replace(/\\/+$/, '');
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const lower: string = trimmed.toLowerCase();
+  if (lower.startsWith('https://*.')) {
+    if (target.port !== 443) {
+      return false;
+    }
+    const base: string = lower.slice(10).replace(/\\.+$/, '');
+    if (base.length === 0) {
+      return false;
+    }
+    const suffix: string = '.' + base;
+    if (target.host.length <= suffix.length || !target.host.endsWith(suffix)) {
+      return false;
+    }
+    const sub: string = target.host.slice(0, target.host.length - suffix.length);
+    return sub.length > 0 && !sub.startsWith('.') && !sub.endsWith('.');
+  }
+  const allowed: ParsedBfUrl | null = bfParseUrl(trimmed);
+  if (allowed === null || allowed.scheme !== 'https') {
+    return false;
+  }
+  return target.host === allowed.host && target.port === allowed.port;
+}
+
+function bfUrlAllowed(rawUrl: string, allowedOrigins: string[], isMainFrame: boolean): boolean {
+  if (rawUrl === 'about:blank') {
+    return true;
+  }
+  const parsed: ParsedBfUrl | null = bfParseUrl(rawUrl);
+  if (parsed === null || parsed.scheme !== 'https') {
+    return false;
+  }
+  if (bfIsBlockedHost(parsed.host)) {
+    return false;
+  }
+  if (!isMainFrame && parsed.host === 'challenges.cloudflare.com' && parsed.port === 443) {
+    return true;
+  }
+  for (let i: number = 0; i < allowedOrigins.length; i++) {
+    if (bfOriginMatches(parsed, allowedOrigins[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readAvoidInsets(win: window.Window): AvoidInsets {
+  let topPx: number = 0;
+  let bottomPx: number = 0;
+  try {
+    const sysAvoid: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+    topPx = sysAvoid.topRect.height;
+    bottomPx = sysAvoid.bottomRect.height;
+  } catch (_e) {
+    // Best-effort system bar inset read.
+  }
+  try {
+    const navAvoid: window.AvoidArea = win.getWindowAvoidArea(
+      window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR,
+    );
+    if (navAvoid.bottomRect.height > bottomPx) {
+      bottomPx = navAvoid.bottomRect.height;
+    }
+  } catch (_e) {
+    // Best-effort gesture bar inset read.
+  }
+  return new AvoidInsets(topPx, bottomPx);
+}
+
+function applyCookiesJson(targetUrl: string, cookiesJson: string): void {
+  const trimmed: string = cookiesJson.trim();
+  if (trimmed.length <= 2) {
+    return;
+  }
+  try {
+    const parsed: Object | null = JSON.parse(trimmed) as Object | null;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return;
+    }
+    const rec: Record<string, Object> = parsed as Record<string, Object>;
+    const keys: string[] = Object.keys(rec);
+    for (let i: number = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      const rawVal: Object = rec[k];
+      if (typeof rawVal !== 'string') {
+        continue;
+      }
+      const v: string = rawVal as string;
+      if (
+        k.length === 0 ||
+        v.length === 0 ||
+        k.includes('=') ||
+        k.includes(';') ||
+        k.includes('\\r') ||
+        k.includes('\\n') ||
+        v.includes(';') ||
+        v.includes('\\r') ||
+        v.includes('\\n')
+      ) {
+        continue;
+      }
+      try {
+        webview.WebCookieManager.configCookieSync(targetUrl, k + '=' + v + '; Path=/; Secure', true);
+      } catch (_ce) {
+        // Ignore optional per-cookie injection errors.
+      }
+    }
+  } catch (_e) {
+    // Ignore malformed cookies JSON.
+  }
+}
+
+function encodeStringMapJson(entries: Map<string, string>): string {
+  const parts: string[] = [];
+  entries.forEach((value: string, key: string): void => {
+    parts.push(JSON.stringify(key) + ':' + JSON.stringify(value));
+  });
+  return '{' + parts.join(',') + '}';
+}
+
+function unwrapJsResult(rawRes: string): string | null {
+  if (rawRes.length === 0 || rawRes === 'null' || rawRes === 'undefined') {
+    return null;
+  }
+  try {
+    const parsed: Object | null = JSON.parse(rawRes) as Object | null;
+    if (typeof parsed === 'string') {
+      return parsed as string;
+    }
+    if (parsed === null) {
+      return null;
+    }
+  } catch (_e) {
+    // Fall through to raw string.
+  }
+  return rawRes;
+}
+
+function safeGetUrl(params: BrowserFetchDialogParams): string {
+  if (!params.controllerAttached) {
+    return '';
+  }
+  try {
+    const u: string = params.controller.getUrl();
+    return typeof u === 'string' ? u : '';
+  } catch (_e) {
+    return '';
+  }
+}
+
+class BrowserFetchDialogParams {
+  barTitle: string;
+  allowedOrigins: string[];
+  topInsetPx: number;
+  bottomInsetPx: number;
+  readonly controller: webview.WebviewController;
+  readonly onUserClose: () => void;
+  visibleInteractive: boolean = false;
+  controllerAttached: boolean = false;
+  pendingUrl: string = '';
+  pendingCookiesJson: string = '';
+  lastStatus: number = 0;
+  loadSeq: number = 0;
+  loadError: string = '';
+  userCancelled: boolean = false;
+  onStateChange: ((visible: boolean, title: string, topPx: number, bottomPx: number) => void) | null = null;
+
+  constructor(
+    barTitle: string,
+    allowedOrigins: string[],
+    topInsetPx: number,
+    bottomInsetPx: number,
+    controller: webview.WebviewController,
+    onUserClose: () => void,
+  ) {
+    this.barTitle = barTitle;
+    this.allowedOrigins = allowedOrigins;
+    this.topInsetPx = topInsetPx;
+    this.bottomInsetPx = bottomInsetPx;
+    this.controller = controller;
+    this.onUserClose = onUserClose;
+  }
+
+  notifyUiState(): void {
+    const cb: ((visible: boolean, title: string, topPx: number, bottomPx: number) => void) | null =
+      this.onStateChange;
+    if (cb !== null) {
+      cb(this.visibleInteractive, this.barTitle, this.topInsetPx, this.bottomInsetPx);
+    }
+  }
+}
+
+@Component
+struct BrowserFetchDialogView {
+  params: BrowserFetchDialogParams = new BrowserFetchDialogParams(
+    '',
+    [],
+    0,
+    0,
+    new webview.WebviewController(),
+    (): void => {},
+  );
+  @State interactiveShown: boolean = false;
+  @State barTitle: string = '';
+  @State topInsetPx: number = 0;
+  @State bottomInsetPx: number = 0;
+
+  aboutToAppear(): void {
+    this.interactiveShown = this.params.visibleInteractive;
+    this.barTitle = this.params.barTitle;
+    this.topInsetPx = this.params.topInsetPx;
+    this.bottomInsetPx = this.params.bottomInsetPx;
+    this.params.onStateChange = (
+      visible: boolean,
+      title: string,
+      topPx: number,
+      bottomPx: number,
+    ): void => {
+      this.interactiveShown = visible;
+      this.barTitle = title;
+      this.topInsetPx = topPx;
+      this.bottomInsetPx = bottomPx;
+    };
+  }
+
+  aboutToDisappear(): void {
+    this.params.onStateChange = null;
+  }
+
+  build(): void {
+    Column() {
+      if (this.interactiveShown) {
+        Column() {
+          Row() {
+            Text(this.barTitle)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFFFF')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+              .padding({ left: 12, right: 8 })
+            Button('✕')
+              .fontSize(15)
+              .fontColor('#FFFFFFFF')
+              .backgroundColor(Color.Transparent)
+              .width(44)
+              .height(44)
+              .onClick((): void => {
+                this.params.onUserClose();
+              })
+          }
+          .width('100%')
+          .height(48)
+          .alignItems(VerticalAlign.Center)
+          .padding({ left: 4, right: 4 })
+        }
+        .width('100%')
+        .backgroundColor('#FF171C24')
+        .padding({ top: px2vp(this.topInsetPx) })
+      }
+
+      Web({
+        src: 'about:blank',
+        controller: this.params.controller,
+        incognitoMode: true,
+      })
+        .javaScriptAccess(true)
+        .domStorageAccess(true)
+        .multiWindowAccess(false)
+        .fileAccess(false)
+        .geolocationAccess(false)
+        .width(this.interactiveShown ? '100%' : 390)
+        .height(this.interactiveShown ? '100%' : 720)
+        .layoutWeight(this.interactiveShown ? 1 : 0)
+        .onControllerAttached((): void => {
+          this.params.controllerAttached = true;
+          if (this.params.pendingUrl.length > 0) {
+            const targetUrl: string = this.params.pendingUrl;
+            const cookiesJson: string = this.params.pendingCookiesJson;
+            this.params.pendingUrl = '';
+            this.params.pendingCookiesJson = '';
+            applyCookiesJson(targetUrl, cookiesJson);
+            try {
+              this.params.controller.loadUrl(targetUrl);
+            } catch (_e) {
+              this.params.loadError = 'error.sourceBrowserFetchFailed';
+            }
+          }
+        })
+        .onLoadIntercept((event): boolean => {
+          if (!event || !event.data) {
+            return false;
+          }
+          const reqUrl: string = event.data.getRequestUrl();
+          const isMain: boolean = event.data.isMainFrame();
+          return !bfUrlAllowed(reqUrl, this.params.allowedOrigins, isMain);
+        })
+        .onPageBegin((): void => {
+          this.params.lastStatus = 0;
+          this.params.loadError = '';
+        })
+        .onHttpErrorReceive((event): void => {
+          if (event && event.request.isMainFrame()) {
+            const code: number = event.response.getResponseCode();
+            if (code >= 0 && code <= 65535) {
+              this.params.lastStatus = code;
+            }
+          }
+        })
+        .onErrorReceive((event): void => {
+          if (event && event.request.isMainFrame()) {
+            if (event.error.getErrorCode() !== -3) {
+              this.params.loadError = 'error.sourceBrowserFetchFailed';
+            }
+          }
+        })
+        .onPageEnd((event): void => {
+          if (event && event.url === 'about:blank') {
+            return;
+          }
+          this.params.loadSeq += 1;
+        })
+        .onAlert((event): boolean => {
+          if (event) {
+            event.result.handleCancel();
+          }
+          return true;
+        })
+        .onConfirm((event): boolean => {
+          if (event) {
+            event.result.handleCancel();
+          }
+          return true;
+        })
+        .onPrompt((event): boolean => {
+          if (event) {
+            event.result.handleCancel();
+          }
+          return true;
+        })
+    }
+    .width(this.interactiveShown ? '100%' : 390)
+    .height(this.interactiveShown ? '100%' : 720)
+    .opacity(this.interactiveShown ? 1.0 : 0.0)
+    .hitTestBehavior(this.interactiveShown ? HitTestMode.Default : HitTestMode.None)
+    .backgroundColor(this.interactiveShown ? '#FF12141C' : Color.Transparent)
+    .padding({ bottom: this.interactiveShown ? px2vp(this.bottomInsetPx) : 0 })
+  }
+}
+
+@Builder
+function buildBrowserFetchDialog(params: BrowserFetchDialogParams): void {
+  BrowserFetchDialogView({ params: params })
+}
+
+class ActiveBfSession {
+  readonly sourceId: string;
+  readonly uiContext: UIContext;
+  content: ComponentContent<BrowserFetchDialogParams> | null;
+  readonly params: BrowserFetchDialogParams;
+  dialogOpen: boolean = true;
+
+  constructor(
+    sourceId: string,
+    uiContext: UIContext,
+    content: ComponentContent<BrowserFetchDialogParams>,
+    params: BrowserFetchDialogParams,
+  ) {
+    this.sourceId = sourceId;
+    this.uiContext = uiContext;
+    this.content = content;
+    this.params = params;
+  }
+}
+
+const bfSessions: Map<string, ActiveBfSession> = new Map<string, ActiveBfSession>();
+
+function updateDialogOverlay(session: ActiveBfSession, visible: boolean): Promise<void> {
+  if (!session.dialogOpen || session.content === null) {
+    return Promise.resolve();
+  }
+  try {
+    return session.uiContext
+      .getPromptAction()
+      .updateCustomDialog(session.content, {
+        alignment: DialogAlignment.Center,
+        autoCancel: false,
+        maskColor: visible ? '#CC000000' : Color.Transparent,
+      })
+      .catch((): void => {});
+  } catch (_e) {
+    return Promise.resolve();
+  }
+}
+
+function handleUserClose(sourceId: string): void {
+  const session: ActiveBfSession | undefined = bfSessions.get(sourceId);
+  if (session === undefined) {
+    return;
+  }
+  session.params.userCancelled = true;
+  session.params.visibleInteractive = false;
+  session.params.notifyUiState();
+  updateDialogOverlay(session, false);
+}
+
+function teardownSession(session: ActiveBfSession): Promise<void> {
+  const content: ComponentContent<BrowserFetchDialogParams> | null = session.content;
+  const wasOpen: boolean = session.dialogOpen;
+  session.dialogOpen = false;
+  session.content = null;
+  session.params.visibleInteractive = false;
+  session.params.pendingUrl = '';
+  session.params.pendingCookiesJson = '';
+  session.params.onStateChange = null;
+  if (session.params.controllerAttached) {
+    try {
+      session.params.controller.stop();
+    } catch (_e) {
+      // Ignore stop error during teardown.
+    }
+    try {
+      session.params.controller.loadUrl('about:blank');
+    } catch (_e) {
+      // Ignore teardown load error.
+    }
+  }
+  session.params.controllerAttached = false;
+  if (wasOpen && content !== null) {
+    return session.uiContext
+      .getPromptAction()
+      .closeCustomDialog(content)
+      .catch((): void => {})
+      .then((): void => {
+        try {
+          content.dispose();
+        } catch (_e) {
+          // Ignore dispose race.
+        }
+      });
+  }
+  if (content !== null) {
+    try {
+      content.dispose();
+    } catch (_e) {
+      // Ignore dispose race.
+    }
+  }
+  return Promise.resolve();
+}
+
+export async function clearOhosBrowserFetch(sourceId: string): Promise<void> {
+  const targets: ActiveBfSession[] = [];
+  if (sourceId.length > 0) {
+    const existing: ActiveBfSession | undefined = bfSessions.get(sourceId);
+    if (existing !== undefined) {
+      bfSessions.delete(sourceId);
+      targets.push(existing);
+    }
+  } else {
+    bfSessions.forEach((s: ActiveBfSession): void => {
+      targets.push(s);
+    });
+    bfSessions.clear();
+  }
+  for (let i: number = 0; i < targets.length; i++) {
+    await teardownSession(targets[i]);
+  }
+  try {
+    webview.WebCookieManager.clearAllCookiesSync(true);
+  } catch (_err) {
+    // Ignore cookie clear error when no incognito store initialized.
+  }
+}
+
+export async function bfNavigate(
+  win: window.Window,
+  payload: BfNavigatePayload,
+): Promise<string> {
+  const sourceId: string = payload.sourceId || '';
+  if (sourceId.length === 0 || !bfUrlAllowed(payload.url, payload.allowedOrigins, true)) {
+    return JSON.stringify(new BfNavResult('', 0, 0, 'error.sourceBrowserFetchFailed'));
+  }
+
+  const insets: AvoidInsets = readAvoidInsets(win);
+  const existing: ActiveBfSession | undefined = bfSessions.get(sourceId);
+  if (existing !== undefined && existing.dialogOpen && existing.content !== null) {
+    const p: BrowserFetchDialogParams = existing.params;
+    const beforeSeq: number = p.loadSeq;
+    p.allowedOrigins = payload.allowedOrigins;
+    p.barTitle = payload.title;
+    p.topInsetPx = insets.topPx;
+    p.bottomInsetPx = insets.bottomPx;
+    p.userCancelled = false;
+    p.lastStatus = 0;
+    p.loadError = '';
+    p.notifyUiState();
+    if (p.controllerAttached) {
+      p.pendingUrl = '';
+      p.pendingCookiesJson = '';
+      applyCookiesJson(payload.url, payload.cookiesJson || '');
+      try {
+        p.controller.loadUrl(payload.url);
+      } catch (_e) {
+        p.loadError = 'error.sourceBrowserFetchFailed';
+      }
+    } else {
+      p.pendingUrl = payload.url;
+      p.pendingCookiesJson = payload.cookiesJson || '';
+    }
+    const errStr: string | null = p.loadError.length > 0 ? p.loadError : null;
+    return JSON.stringify(new BfNavResult(safeGetUrl(p), p.lastStatus, beforeSeq, errStr));
+  }
+
+  if (existing !== undefined) {
+    bfSessions.delete(sourceId);
+    await teardownSession(existing);
+  }
+
+  const uiContext: UIContext = win.getUIContext();
+  const controller: webview.WebviewController = new webview.WebviewController();
+  const params: BrowserFetchDialogParams = new BrowserFetchDialogParams(
+    payload.title,
+    payload.allowedOrigins,
+    insets.topPx,
+    insets.bottomPx,
+    controller,
+    (): void => {
+      handleUserClose(sourceId);
+    },
+  );
+  params.pendingUrl = payload.url;
+  params.pendingCookiesJson = payload.cookiesJson || '';
+
+  const content: ComponentContent<BrowserFetchDialogParams> =
+    new ComponentContent<BrowserFetchDialogParams>(
+      uiContext,
+      wrapBuilder(buildBrowserFetchDialog),
+      params,
+    );
+  const session: ActiveBfSession = new ActiveBfSession(sourceId, uiContext, content, params);
+  bfSessions.set(sourceId, session);
+
+  try {
+    await uiContext.getPromptAction().openCustomDialog(content, {
+      alignment: DialogAlignment.Center,
+      isModal: false,
+      autoCancel: false,
+      maskColor: Color.Transparent,
+      onWillDismiss: (action: DismissDialogAction): void => {
+        if (!params.visibleInteractive) {
+          return;
+        }
+        params.userCancelled = true;
+        params.visibleInteractive = false;
+        params.onStateChange = null;
+        session.dialogOpen = false;
+        const toDispose: ComponentContent<BrowserFetchDialogParams> | null = session.content;
+        session.content = null;
+        if (params.controllerAttached) {
+          try {
+            params.controller.stop();
+          } catch (_e) {
+            // Ignore stop failure during dismiss.
+          }
+        }
+        params.controllerAttached = false;
+        action.dismiss();
+        if (toDispose !== null) {
+          setTimeout((): void => {
+            try {
+              toDispose.dispose();
+            } catch (_e) {
+              // Ignore dispose race.
+            }
+          }, 120);
+        }
+      },
+    });
+  } catch (_openErr) {
+    if (bfSessions.get(sourceId) === session) {
+      bfSessions.delete(sourceId);
+    }
+    session.dialogOpen = false;
+    session.content = null;
+    try {
+      content.dispose();
+    } catch (_e) {
+      // Ignore dispose race.
+    }
+    return JSON.stringify(new BfNavResult('', 0, 0, 'error.sourceBrowserFetchFailed'));
+  }
+
+  const errStr: string | null = params.loadError.length > 0 ? params.loadError : null;
+  return JSON.stringify(new BfNavResult(safeGetUrl(params), params.lastStatus, 0, errStr));
+}
+
+export async function bfEval(sourceId: string, script: string): Promise<string> {
+  const session: ActiveBfSession | undefined = bfSessions.get(sourceId);
+  if (session === undefined) {
+    return JSON.stringify(new BfEvalResult('', 0, null, 0, false, 'error.sourceBrowserFetchFailed'));
+  }
+  const params: BrowserFetchDialogParams = session.params;
+  if (params.userCancelled) {
+    const errStr: string | null = params.loadError.length > 0 ? params.loadError : null;
+    return JSON.stringify(
+      new BfEvalResult(safeGetUrl(params), params.lastStatus, null, params.loadSeq, true, errStr),
+    );
+  }
+  if (!session.dialogOpen || !params.controllerAttached) {
+    const errStr: string | null = params.loadError.length > 0 ? params.loadError : null;
+    return JSON.stringify(
+      new BfEvalResult(safeGetUrl(params), params.lastStatus, null, params.loadSeq, false, errStr),
+    );
+  }
+
+  let evalValue: string | null = null;
+  try {
+    const rawRes: string = await params.controller.runJavaScript(script);
+    evalValue = unwrapJsResult(rawRes);
+  } catch (_e) {
+    evalValue = null;
+  }
+  const nativeUrl: string = safeGetUrl(params);
+  const errStr: string | null = params.loadError.length > 0 ? params.loadError : null;
+  return JSON.stringify(
+    new BfEvalResult(nativeUrl, params.lastStatus, evalValue, params.loadSeq, params.userCancelled, errStr),
+  );
+}
+
+export async function bfSetVisible(
+  win: window.Window,
+  sourceId: string,
+  visible: boolean,
+  title: string,
+): Promise<boolean> {
+  const session: ActiveBfSession | undefined = bfSessions.get(sourceId);
+  if (session === undefined || !session.dialogOpen || session.content === null) {
+    return !visible;
+  }
+
+  if (visible) {
+    bfSessions.forEach((other: ActiveBfSession, key: string): void => {
+      if (key !== sourceId && other.params.visibleInteractive) {
+        other.params.userCancelled = true;
+        other.params.visibleInteractive = false;
+        other.params.notifyUiState();
+        updateDialogOverlay(other, false);
+      }
+    });
+    const insets: AvoidInsets = readAvoidInsets(win);
+    session.params.topInsetPx = insets.topPx;
+    session.params.bottomInsetPx = insets.bottomPx;
+    session.params.userCancelled = false;
+    if (title.length > 0) {
+      session.params.barTitle = title;
+    }
+    session.params.visibleInteractive = true;
+    session.params.notifyUiState();
+  } else {
+    session.params.visibleInteractive = false;
+    session.params.notifyUiState();
+  }
+
+  await updateDialogOverlay(session, visible);
+  return true;
+}
+
+export function bfCookies(_sourceId: string, targetUrl: string): string {
+  const parsed: ParsedBfUrl | null = bfParseUrl(targetUrl);
+  if (parsed === null || parsed.scheme !== 'https' || bfIsBlockedHost(parsed.host)) {
+    return '{}';
+  }
+  const entries: Map<string, string> = new Map<string, string>();
+  try {
+    const raw: string = webview.WebCookieManager.fetchCookieSync(targetUrl, true);
+    if (raw.length > 0) {
+      const parts: string[] = raw.split(';');
+      for (let i: number = 0; i < parts.length; i++) {
+        const item: string = parts[i].trim();
+        const eq: number = item.indexOf('=');
+        if (eq <= 0) {
+          continue;
+        }
+        const name: string = item.slice(0, eq).trim();
+        const val: string = item.slice(eq + 1).trim();
+        if (name.length > 0 && val.length > 0) {
+          entries.set(name, val);
+        }
+      }
+    }
+  } catch (_e) {
+    // Return empty JSON object if incognito cookie store is unavailable.
+  }
+  return encodeStringMapJson(entries);
+}
+`;
+
 const WINDOW_PLUGIN_ETS = `import {
   AsyncPluginBase,
   BridgeCallContext,
@@ -771,12 +1663,31 @@ import {
   openSourceBrowserModal,
   SourceBrowserOpenPayload,
 } from './SourceBrowserSheet';
+import {
+  bfCookies,
+  BfCookiesPayload,
+  bfEval,
+  BfEvalPayload,
+  BfEvalResult,
+  bfNavigate,
+  BfNavigatePayload,
+  BfNavResult,
+  bfSetVisible,
+  BfSetVisiblePayload,
+  clearOhosBrowserFetch,
+} from './BrowserFetchSheet';
 
 const ORIENTATION_REQUEST_TYPE = 'hghubx.window.OrientationRequest';
 const IMMERSIVE_REQUEST_TYPE = 'hghubx.window.ImmersiveRequest';
 const SYSTEM_BAR_THEME_REQUEST_TYPE = 'hghubx.window.SystemBarThemeRequest';
 const SOURCE_BROWSER_OPEN_REQUEST_TYPE = 'hghubx.window.SourceBrowserOpenRequest';
 const SOURCE_BROWSER_CLOSE_REQUEST_TYPE = 'hghubx.window.SourceBrowserCloseRequest';
+const BF_NAVIGATE_REQUEST_TYPE = 'hghubx.window.BfNavigateRequest';
+const BF_EVAL_REQUEST_TYPE = 'hghubx.window.BfEvalRequest';
+const BF_SET_VISIBLE_REQUEST_TYPE = 'hghubx.window.BfSetVisibleRequest';
+const BF_COOKIES_REQUEST_TYPE = 'hghubx.window.BfCookiesRequest';
+const BF_JSON_RESPONSE_TYPE = 'hghubx.window.BfJsonResponse';
+const BROWSER_FETCH_CLEAR_REQUEST_TYPE = 'hghubx.window.BrowserFetchClearRequest';
 const WINDOW_ACK_TYPE = 'hghubx.window.AckResponse';
 
 interface OrientationRequest {
@@ -800,6 +1711,18 @@ class WindowAckResponse {
 
   constructor(ok: boolean) {
     this.ok = ok;
+  }
+}
+
+interface BrowserFetchClearRequest {
+  sourceId: string;
+}
+
+class BfJsonResponse {
+  readonly resultJson: string;
+
+  constructor(resultJson: string) {
+    this.resultJson = resultJson;
   }
 }
 
@@ -1007,6 +1930,104 @@ export class WindowBridgePlugin extends AsyncPluginBase {
       const _req = payload.value as SourceBrowserCloseRequest;
       try {
         await closeSourceBrowserModal();
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(true) };
+      } catch (_err) {
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(false) };
+      }
+    }
+
+    if (action === 'bf-navigate') {
+      if (
+        payload.typeName !== BF_NAVIGATE_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.bf-navigate requires bridge type \${BF_NAVIGATE_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as BfNavigatePayload;
+      try {
+        const win = await window.getLastWindow(context.abilityContext);
+        const resultJson: string = await bfNavigate(win, req);
+        return { typeName: BF_JSON_RESPONSE_TYPE, value: new BfJsonResponse(resultJson) };
+      } catch (_err) {
+        const fallback: string = JSON.stringify(
+          new BfNavResult('', 0, 0, 'error.sourceBrowserFetchFailed'),
+        );
+        return { typeName: BF_JSON_RESPONSE_TYPE, value: new BfJsonResponse(fallback) };
+      }
+    }
+
+    if (action === 'bf-eval') {
+      if (
+        payload.typeName !== BF_EVAL_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.bf-eval requires bridge type \${BF_EVAL_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as BfEvalPayload;
+      try {
+        const resultJson: string = await bfEval(req.sourceId || '', req.script || '');
+        return { typeName: BF_JSON_RESPONSE_TYPE, value: new BfJsonResponse(resultJson) };
+      } catch (_err) {
+        const fallback: string = JSON.stringify(
+          new BfEvalResult('', 0, null, 0, false, 'error.sourceBrowserFetchFailed'),
+        );
+        return { typeName: BF_JSON_RESPONSE_TYPE, value: new BfJsonResponse(fallback) };
+      }
+    }
+
+    if (action === 'bf-set-visible') {
+      if (
+        payload.typeName !== BF_SET_VISIBLE_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.bf-set-visible requires bridge type \${BF_SET_VISIBLE_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as BfSetVisiblePayload;
+      try {
+        const win = await window.getLastWindow(context.abilityContext);
+        const ok: boolean = await bfSetVisible(
+          win,
+          req.sourceId || '',
+          req.visible === true,
+          req.title || '',
+        );
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(ok) };
+      } catch (_err) {
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(false) };
+      }
+    }
+
+    if (action === 'bf-cookies') {
+      if (
+        payload.typeName !== BF_COOKIES_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.bf-cookies requires bridge type \${BF_COOKIES_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as BfCookiesPayload;
+      try {
+        const resultJson: string = bfCookies(req.sourceId || '', req.url || '');
+        return { typeName: BF_JSON_RESPONSE_TYPE, value: new BfJsonResponse(resultJson) };
+      } catch (_err) {
+        return { typeName: BF_JSON_RESPONSE_TYPE, value: new BfJsonResponse('{}') };
+      }
+    }
+
+    if (action === 'clear-browser-fetch') {
+      if (
+        payload.typeName !== BROWSER_FETCH_CLEAR_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.clear-browser-fetch requires bridge type \${BROWSER_FETCH_CLEAR_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as BrowserFetchClearRequest;
+      try {
+        await clearOhosBrowserFetch(req.sourceId || '');
         return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(true) };
       } catch (_err) {
         return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(false) };
@@ -2249,6 +3270,7 @@ for (const entryDir of ["entry_mobile", "entry_desktop"]) {
     registerPluginInEntryAbility(entryAbilityPath, plugin.className, plugin.fileStem);
   }
   fs.writeFileSync(path.join(abilityDir, "SourceBrowserSheet.ets"), SOURCE_BROWSER_SHEET_ETS);
+  fs.writeFileSync(path.join(abilityDir, "BrowserFetchSheet.ets"), BROWSER_FETCH_SHEET_ETS);
   if (patchEntryAbilityTheme(entryAbilityPath)) {
     themePatchCount += 1;
   }
