@@ -9,6 +9,10 @@ mod i18n_packs;
 mod ios_layout;
 #[cfg(any(target_os = "ios", test))]
 mod ios_media_http;
+#[cfg(target_os = "ios")]
+mod ios_media_session;
+#[cfg(target_os = "ios")]
+mod ios_source_browser;
 mod lines;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux_http;
@@ -23,12 +27,15 @@ mod media_prefetch;
 mod media_range;
 mod media_referer;
 mod media_stats;
+mod media_unwrap;
 mod net;
 mod net_diag;
 mod net_pool;
 mod network_policy;
 #[cfg(target_env = "ohos")]
 mod ohos_haptic;
+#[cfg(target_env = "ohos")]
+mod ohos_media;
 #[cfg(target_env = "ohos")]
 mod ohos_window;
 mod playback_log;
@@ -157,6 +164,79 @@ async fn trigger_haptic(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_env = "ohos"), allow(dead_code))]
+pub(crate) struct NativeMediaSessionPayload {
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+    pub(crate) playing: bool,
+    pub(crate) position_ms: u64,
+    pub(crate) duration_ms: u64,
+    pub(crate) playback_rate: f64,
+    pub(crate) can_prev: bool,
+    pub(crate) can_next: bool,
+    pub(crate) background_play: bool,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) muted: bool,
+    pub(crate) artwork_key: String,
+    pub(crate) artwork_base64: Option<String>,
+}
+
+/// 同步系统原生媒体会话与后台音频保活状态（iOS 驱动 AVAudioSession，HarmonyOS 经
+/// `@kit.AVSessionKit` / `@kit.BackgroundTasksKit` 桥接，其余平台由各自桥接或 Web MediaSession 处理）。
+#[tauri::command]
+async fn sync_native_media_session(
+    app: tauri::AppHandle,
+    state: NativeMediaSessionPayload,
+) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = &app;
+        let playing = state.playing;
+        let background_play = state.background_play;
+        let muted = state.muted;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            ios_media_session::sync(playing, background_play, muted);
+        })
+        .await;
+        Ok(())
+    }
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = &app;
+        ohos_media::sync_media_session(state).await
+    }
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    {
+        let _ = (&app, state);
+        Ok(())
+    }
+}
+
+/// 释放系统原生媒体会话并恢复音频焦点 / 停止后台音频长时任务。
+#[tauri::command]
+async fn clear_native_media_session(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = &app;
+        ios_media_session::clear();
+        Ok(())
+    }
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = &app;
+        ohos_media::clear_media_session().await
+    }
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    {
+        let _ = &app;
+        Ok(())
+    }
+}
+
 fn allowed_dev_host(host: &str) -> bool {
     if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
         return true;
@@ -216,10 +296,35 @@ fn deliver_desktop_deep_link(app: &tauri::AppHandle, raw: &str) {
     }
 }
 
+fn init_bounded_tokio_runtime() {
+    static TOKIO_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
+        std::sync::OnceLock::new();
+    if TOKIO_RUNTIME.get().is_some() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .clamp(2, 4);
+    if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(32)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .enable_all()
+        .build()
+    {
+        let handle = rt.handle().clone();
+        if TOKIO_RUNTIME.set(rt).is_ok() {
+            tauri::async_runtime::set(handle);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]
 pub fn run() {
     logging::install_panic_hook(net::redact_error_proxy_auth);
+    init_bounded_tokio_runtime();
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     let builder = if let Some(public_key) = updater::desktop::public_key() {
@@ -248,6 +353,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_deep_link::init());
+    let session_store = std::sync::Arc::new(session::SessionStore::new());
     let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
@@ -255,10 +361,11 @@ pub fn run() {
                 .open_js_links_on_click(false)
                 .build(),
         )
-        .manage(Api::new())
+        .manage(std::sync::Arc::clone(&session_store))
+        .manage(Api::with_session(session_store))
         .on_page_load(|webview, payload| {
             #[cfg(target_os = "ios")]
-            {
+            if webview.label() == "main" {
                 let finished = payload.event() == tauri::webview::PageLoadEvent::Finished;
                 ios_layout::apply(webview, finished);
                 if finished {
@@ -278,6 +385,9 @@ pub fn run() {
             let _ = (webview, payload);
         })
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                source::browser::unregister_window(window.label());
+            }
             #[cfg(target_env = "ohos")]
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 use tauri::Emitter;
@@ -287,8 +397,6 @@ pub fn run() {
                 };
                 let _ = window.app_handle().emit("hg:system-theme", value);
             }
-            #[cfg(not(target_env = "ohos"))]
-            let _ = (window, event);
         })
         .setup(|app| {
             #[cfg(all(desktop, not(target_env = "ohos")))]
@@ -347,7 +455,11 @@ pub fn run() {
                 source::bind(&dir);
                 i18n_packs::bind(&dir);
                 let state: tauri::State<Api> = app.state();
-                state.session.bind(dir);
+                state.session.bind_with_migration(
+                    dir,
+                    &source::installed_source_origins(),
+                    net::persisted_line_binding(),
+                );
             }
             if let Ok(cache_dir) = app.path().app_cache_dir() {
                 playback_log::bind_export_dir(&cache_dir.join("exports"));
@@ -360,7 +472,10 @@ pub fn run() {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             linux_http::start();
             #[cfg(target_os = "ios")]
-            ios_layout::bind_file_open_app(app.handle().clone());
+            {
+                ios_layout::bind_file_open_app(app.handle().clone());
+                ios_media_session::bind_app(app.handle().clone());
+            }
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
             macos_titlebar::create_main_window(app)?;
@@ -376,6 +491,7 @@ pub fn run() {
                 {
                     let _ = ohos_app.register_plugin(ohos_window::WindowBridgePlugin);
                     ohos_haptic::register(&ohos_app);
+                    ohos_media::register(&ohos_app, app.handle().clone());
                     playback_log::register_ohos_share(&ohos_app);
                     let back_handle = app.handle().clone();
                     ohos_app.on_back_press_intercept(move || {
@@ -393,11 +509,16 @@ pub fn run() {
             tauri::plugin::Builder::<_, ()>::new("navigation-guard")
                 .on_webview_ready(|webview| {
                     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-                    linux_webview::configure(&webview);
+                    if webview.label() == "main" {
+                        linux_webview::configure(&webview);
+                    }
                     #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
                     let _ = webview;
                 })
-                .on_navigation(|_webview, url| {
+                .on_navigation(|webview, url| {
+                    if source::browser::is_source_browser_label(webview.label()) {
+                        return source::browser::allow_webview_navigation(webview.label(), url);
+                    }
                     let host = url.host_str().unwrap_or("");
                     (url.scheme() == "tauri" && host == "localhost")
                         // Android 上自定义协议表现为 http://<scheme>.localhost，WebView 有时把它
@@ -417,16 +538,19 @@ pub fn run() {
                 .get("Origin")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            if playback_log::enabled() {
-                let resource = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-                    .find(|(key, _)| key == "u")
-                    .map(|(_, value)| playback_log::resource_id(&value));
-                let route = match request.uri().path() { "/hls" => "playlist", "/seg" => "segment_or_key", "/img" => "image", _ => "unknown" };
-                let range = request.headers().get("Range").and_then(|v| v.to_str().ok())
-                    .filter(|v| v.len() <= 100 && v.bytes().all(|b| b.is_ascii_digit() || b"bytes=,- ".contains(&b)));
-                let origin_kind = match request_origin.as_deref() { None => "missing", Some("null") => "null", Some(origin) if allowed_frontend_origin(origin) => "app", _ => "other" };
-                playback_log::record("protocol.request", serde_json::json!({"resource": resource, "route": route, "method": request.method().as_str(), "range": range, "origin_kind": origin_kind}));
-            }
+            let log_req = playback_log::enabled().then(|| {
+                let method = request.method().as_str().to_owned();
+                let raw_range = request
+                    .headers()
+                    .get("Range")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| {
+                        v.len() <= 100
+                            && v.bytes().all(|b| b.is_ascii_digit() || b"bytes=,- ".contains(&b))
+                    })
+                    .map(str::to_owned);
+                (method, raw_range)
+            });
             // 部分 Android WebView 在拦截 http://<scheme>.localhost 时给不出 Origin（或给空串），
             // 严格模式下会被误判成外部来源直接 403 —— 这就是「接口通了、m3u8 却立刻 networkError」。
             // 这条通道只通向 media::handle 的 /img /hls /seg，后端仍按严格模式做 SSRF 校验，
@@ -437,7 +561,9 @@ pub fn run() {
                 Some(origin) => allowed_frontend_origin(origin),
             };
             if !origin_ok {
-                playback_log::record("security.origin_denied", serde_json::json!({"origin_null": request_origin.as_deref() == Some("null")}));
+                if playback_log::enabled() {
+                    playback_log::record("security.origin_denied", serde_json::json!({"origin_null": request_origin.as_deref() == Some("null")}));
+                }
                 responder.respond(media::respond(403, "text/plain", b"origin denied".to_vec(), "no-store"));
                 return;
             }
@@ -458,6 +584,14 @@ pub fn run() {
             // （Windows/Android 是 http://<scheme>.localhost，macOS/iOS/Linux 是 <scheme>://localhost）。
             // 它同时是 m3u8 分片/key 改写用的前缀，必须与前端 src/shared/api/api.ts 的 LOCAL 一致。
             tauri::async_runtime::spawn(async move {
+                if let Some((method, log_range)) = log_req {
+                    let resource = url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "u")
+                        .map(|(_, value)| playback_log::resource_id(&value));
+                    let route = match path.as_str() { "/hls" => "playlist", "/seg" => "segment_or_key", "/img" => "image", _ => "unknown" };
+                    let origin_kind = match request_origin.as_deref() { None => "missing", Some("null") => "null", Some(origin) if allowed_frontend_origin(origin) => "app", _ => "other" };
+                    playback_log::record("protocol.request", serde_json::json!({"resource": resource, "route": route, "method": method, "range": log_range, "origin_kind": origin_kind}));
+                }
                 let mut resp = media::handle(&path, &query, media::LOCAL_ORIGIN, range.as_deref()).await;
                 if let Some(origin) =
                     request_origin.and_then(|s| tauri::http::HeaderValue::from_str(&s).ok())
@@ -491,6 +625,8 @@ pub fn run() {
             system_theme,
             set_system_bar_theme,
             trigger_haptic,
+            sync_native_media_session,
+            clear_native_media_session,
             playback_log::playback_log_status,
             playback_log::playback_log_set,
             playback_log::playback_log_set_limit,
@@ -576,6 +712,7 @@ pub fn run() {
             source::commands::source_state,
             source::commands::source_import,
             source::commands::source_resolve_import,
+            source::commands::source_resolve_file_import,
             source::commands::source_import_subscription,
             source::commands::source_probe_subscription,
             source::commands::source_activate,
@@ -583,10 +720,11 @@ pub fn run() {
             source::commands::source_remove,
             source::commands::source_remove_many,
             source::commands::source_set_allow_untrusted,
-            source::commands::source_export_share_code,
+            source::commands::source_create_share_link,
             source::commands::source_check_update,
             source::commands::source_test,
             source::commands::source_take_deep_link,
+            source::browser::source_open_browser,
             source::file_import::source_peek_file_import,
             source::file_import::source_ack_file_import,
             source::lan::legacy::source_lan_push_start,
@@ -633,6 +771,11 @@ pub fn run() {
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
         ) {
+            #[cfg(target_os = "ios")]
+            ios_media_session::clear();
+            if let Some(session) = app_handle.try_state::<std::sync::Arc<session::SessionStore>>() {
+                session.flush_persist_sync();
+            }
             source::flush_kv();
             playback_log::flush();
         }

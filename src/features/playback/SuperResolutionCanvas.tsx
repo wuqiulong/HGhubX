@@ -23,6 +23,7 @@
 
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { DetailUpscaler } from "./detailUpscaler";
+import { isNativePipActive, subscribeNativePip } from "./nativePip";
 import { superResolutionRequested, superResolutionVariant, type SuperResolutionVariant } from "./superResolutionRequest";
 import type { SuperResolutionTestDeblock, SuperResolutionTestDetailGain, SuperResolutionTestFaceMask, SuperResolutionTestGrain, SuperResolutionTestPortraitContrast, SuperResolutionTestScale } from "../../shared/model/store";
 import "../../styles/super-resolution.css";
@@ -587,6 +588,11 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     let framebuffer: WebGLFramebuffer | null = null;
     let filterFramebuffer: WebGLFramebuffer | null = null;
     let detailFramebuffer: WebGLFramebuffer | null = null;
+    let presentFramebuffer: WebGLFramebuffer | null = null;
+    let presentRenderbuffer: WebGLRenderbuffer | null = null;
+    let presentWidth = 0;
+    let presentHeight = 0;
+    let pendingInPresent = false;
     let detailScaledFormat: "rgba8" | "rgba16f" = "rgba8";
     let filterWidth = 0;
     let filterHeight = 0;
@@ -637,6 +643,49 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     let resampleDetailSizeLoc: WebGLUniformLocation | null = null;
     let resampleOutputLoc: WebGLUniformLocation | null = null;
 
+    const releasePresentTarget = () => {
+      if (gl) {
+        if (presentFramebuffer) gl.deleteFramebuffer(presentFramebuffer);
+        if (presentRenderbuffer) gl.deleteRenderbuffer(presentRenderbuffer);
+      }
+      presentFramebuffer = null;
+      presentRenderbuffer = null;
+      presentWidth = 0;
+      presentHeight = 0;
+      pendingInPresent = false;
+    };
+    const ensurePresentTarget = () => {
+      if (!gl || !width || !height) return null;
+      if (presentFramebuffer && presentRenderbuffer && presentWidth === width && presentHeight === height) {
+        return presentFramebuffer;
+      }
+      releasePresentTarget();
+      const rb = gl.createRenderbuffer();
+      const fb = gl.createFramebuffer();
+      if (!rb || !fb) {
+        if (rb) gl.deleteRenderbuffer(rb);
+        if (fb) gl.deleteFramebuffer(fb);
+        throw new Error("Unable to create present framebuffer");
+      }
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+        gl.deleteFramebuffer(fb);
+        gl.deleteRenderbuffer(rb);
+        throw new Error("Incomplete present framebuffer");
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      presentRenderbuffer = rb;
+      presentFramebuffer = fb;
+      presentWidth = width;
+      presentHeight = height;
+      return fb;
+    };
     const hideCanvas = () => {
       visibleMediaTime = null;
       if (canvas.dataset.active === "off") return;
@@ -645,6 +694,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     };
     const invalidateFrame = () => {
       pendingMediaTime = null;
+      pendingInPresent = false;
       hideCanvas();
     };
     const frameMatchesClock = (mediaTime: number) =>
@@ -670,6 +720,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       });
     };
 
+    let unsubNativePip: (() => void) | null = null;
     const stop = () => {
       if (disposed) {
         releaseLostContextIfDetached();
@@ -690,6 +741,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
         if (framebuffer) gl.deleteFramebuffer(framebuffer);
         if (filterFramebuffer) gl.deleteFramebuffer(filterFramebuffer);
         if (detailFramebuffer) gl.deleteFramebuffer(detailFramebuffer);
+        releasePresentTarget();
         if (programEasu) gl.deleteProgram(programEasu);
         if (programRcas) gl.deleteProgram(programRcas);
         if (programComposite) gl.deleteProgram(programComposite);
@@ -708,7 +760,10 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       canvas.height = 0;
       releaseLostContextIfDetached();
       video.removeEventListener("loadeddata", drawOnce);
-      video.removeEventListener("playing", drawOnce);
+      video.removeEventListener("play", onPlay);
+      video.removeEventListener("playing", onPlay);
+      video.removeEventListener("pause", onPauseOrEnded);
+      video.removeEventListener("ended", onPauseOrEnded);
       video.removeEventListener("seeking", invalidateFrame);
       video.removeEventListener("seeked", drawOnce);
       video.removeEventListener("emptied", invalidateFrame);
@@ -716,10 +771,13 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       video.removeEventListener("resize", onSizeDirty);
       window.removeEventListener("resize", onSizeDirty);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      unsubNativePip?.();
+      unsubNativePip = null;
       canvas.removeEventListener("webglcontextlost", onContextLost);
       hideCanvas();
     };
 
+    const isPausedByHost = () => document.hidden || isNativePipActive();
     const drawOnce = () => {
       if (!video.requestVideoFrameCallback || video.paused) {
         safeDraw(video.currentTime, true);
@@ -734,14 +792,67 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       }
       drawOnce();
     };
+    const stopFrameLoop = () => {
+      if (frameHandle && video.cancelVideoFrameCallback) {
+        video.cancelVideoFrameCallback(frameHandle);
+        frameHandle = 0;
+      }
+      if (fallbackTimer) {
+        window.clearInterval(fallbackTimer);
+        fallbackTimer = 0;
+      }
+    };
+    const stopSchedule = () => {
+      stopFrameLoop();
+      if (renderCheck) {
+        window.cancelAnimationFrame(renderCheck);
+        renderCheck = 0;
+      }
+      if (pausedRetryTimer) {
+        window.clearTimeout(pausedRetryTimer);
+        pausedRetryTimer = 0;
+      }
+      if (gl && renderFence) {
+        gl.deleteSync(renderFence);
+        renderFence = null;
+      }
+      pendingMediaTime = null;
+      pendingInPresent = false;
+      releasePresentTarget();
+    };
     const onVisibilityChange = () => {
-      if (document.hidden) invalidateFrame();
-      else drawOnce();
+      if (isPausedByHost()) {
+        stopSchedule();
+        invalidateFrame();
+      } else {
+        sizeDirty = true;
+        if (video.paused || video.ended) {
+          if (!video.ended) drawOnce();
+        } else {
+          schedule();
+          if (!video.requestVideoFrameCallback) drawOnce();
+        }
+      }
+    };
+    const onPlay = () => {
+      schedule();
+      if (!video.requestVideoFrameCallback) drawOnce();
+    };
+    const onPauseOrEnded = () => {
+      stopSchedule();
     };
 
     const checkRender = (now: number) => {
       renderCheck = 0;
-      if (!gl || !renderFence) return;
+      if (disposed || !gl || !renderFence) return;
+      if (isPausedByHost()) {
+        gl.deleteSync(renderFence);
+        renderFence = null;
+        pendingMediaTime = null;
+        pendingInPresent = false;
+        releasePresentTarget();
+        return;
+      }
       const status = gl.clientWaitSync(renderFence, 0, 0);
       if (status === gl.WAIT_FAILED) {
         setFailed(true);
@@ -754,7 +865,9 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
         if (useDetail && ++slowDetailFrames >= MAX_SLOW_DETAIL_FRAMES) useDetail = false;
       }
       if (status === gl.TIMEOUT_EXPIRED) {
-        renderCheck = window.requestAnimationFrame(checkRender);
+        if (!disposed && !isPausedByHost()) {
+          renderCheck = window.requestAnimationFrame(checkRender);
+        }
         return;
       }
       gl.deleteSync(renderFence);
@@ -769,15 +882,18 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
         }
       }
       const mediaTime = pendingMediaTime;
+      const hasPresent = pendingInPresent;
       pendingMediaTime = null;
-      if (mediaTime === null || document.hidden || video.seeking || !frameMatchesClock(mediaTime)) {
-        if (sizeDirty || video.paused) {
+      pendingInPresent = false;
+      if (mediaTime === null || isPausedByHost() || video.seeking || !frameMatchesClock(mediaTime)) {
+        if (hasPresent) releasePresentTarget();
+        if (!disposed && !isPausedByHost() && !video.seeking && (sizeDirty || video.paused)) {
           const delay = Math.max(0, retryAfter - performance.now());
           if (delay > 0) {
             if (!pausedRetryTimer) {
               pausedRetryTimer = window.setTimeout(() => {
                 pausedRetryTimer = 0;
-                if (!disposed) drawOnce();
+                if (!disposed && !isPausedByHost() && !video.seeking) drawOnce();
               }, delay);
             }
           } else {
@@ -789,13 +905,24 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       const wasHidden = canvas.style.display !== "block";
       if (wasHidden) {
         canvas.style.display = "block";
-        if (canvas.dataset.active !== "on") canvas.dataset.active = "on";
-        visibleMediaTime = null;
-        slowDetailFrames = 0;
-        // Draw into the visible default framebuffer in this exact rAF compositing cycle
-        // so preserveDrawingBuffer: false never exposes an empty/stale hidden buffer.
-        safeDraw(video.currentTime, true);
-        return;
+        if (hasPresent && presentFramebuffer && presentWidth === width && presentHeight === height) {
+          // Blit the already-rendered hidden output straight into the default framebuffer
+          // in this exact rAF compositing cycle, avoiding a second full shader pipeline run.
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, presentFramebuffer);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+          gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          releasePresentTarget();
+        } else {
+          releasePresentTarget();
+          if (canvas.dataset.active !== "on") canvas.dataset.active = "on";
+          visibleMediaTime = null;
+          slowDetailFrames = 0;
+          safeDraw(video.currentTime, true);
+          return;
+        }
+      } else if (hasPresent) {
+        releasePresentTarget();
       }
       visibleMediaTime = mediaTime;
       slowDetailFrames = 0;
@@ -809,6 +936,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       width = nextWidth;
       height = nextHeight;
       needErrorCheck = true;
+      releasePresentTarget();
       canvas.width = width;
       canvas.height = height;
       if (intermediate) gl.deleteTexture(intermediate);
@@ -863,7 +991,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     };
 
     const draw = (mediaTime: number, force = false) => {
-      if (disposed || !gl || document.hidden || video.seeking) return;
+      if (disposed || !gl || isPausedByHost() || video.seeking) return;
       if (video.readyState < 2 || !video.videoWidth) {
         invalidateFrame();
         return;
@@ -894,7 +1022,6 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       detailUpscaler?.resize(vw, vh, width, height);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, videoTexture);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       try {
         if (videoTexWidth === vw && videoTexHeight === vh) {
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
@@ -911,6 +1038,8 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       }
 
       if (!intermediate || !framebuffer) return;
+      const drawToPresent = canvas.style.display !== "block";
+      const finalFramebuffer = drawToPresent ? ensurePresentTarget() : null;
       const params = paramsRef.current;
       if (useDetail) {
         if (!detailUpscaler || !programComposite) return;
@@ -958,11 +1087,11 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
         gl.uniform1i(easuSourceLoc, 0);
-        gl.uniform2f(easuInputLoc, video.videoWidth, video.videoHeight);
+        gl.uniform2f(easuInputLoc, vw, vh);
         gl.uniform2f(easuOutputLoc, width, height);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, finalFramebuffer);
         gl.viewport(0, 0, width, height);
         gl.useProgram(programComposite);
         gl.bindVertexArray(vertexArray);
@@ -979,6 +1108,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
         gl.uniform1f(compositeFaceMaskLoc, params.faceMask);
         gl.uniform1f(compositeFrameLoc, frames);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (finalFramebuffer) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (reportDiagnostics || frames === 0) canvas.dataset.detailPasses = String(detailUpscaler.passCount);
       } else {
         if (!programRcas) return;
@@ -996,7 +1126,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
           gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, finalFramebuffer);
         gl.viewport(0, 0, width, height);
         gl.useProgram(programRcas);
         gl.bindVertexArray(vertexArray);
@@ -1012,6 +1142,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
         gl.uniform1f(rcasStrengthLoc, isCas ? 0.90 : 1.0);
         gl.uniform1f(rcasModeLoc, isCas ? 1.0 : 0.0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (finalFramebuffer) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         if (reportDiagnostics) canvas.dataset.detailPasses = "0";
       }
 
@@ -1027,6 +1158,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       gl.flush();
       renderStarted = now;
       pendingMediaTime = mediaTime;
+      pendingInPresent = Boolean(finalFramebuffer);
       if (reportDiagnostics) canvas.dataset.cpuMs = (performance.now() - now).toFixed(2);
       renderCheck = window.requestAnimationFrame(checkRender);
     };
@@ -1042,20 +1174,41 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     };
 
     const schedule = () => {
-      if (disposed) return;
+      if (disposed || isPausedByHost()) {
+        stopSchedule();
+        return;
+      }
+      if (video.paused || video.ended) {
+        stopFrameLoop();
+        return;
+      }
       if (video.requestVideoFrameCallback) {
+        if (frameHandle) return;
         frameHandle = video.requestVideoFrameCallback((_, { mediaTime }) => {
+          frameHandle = 0;
           safeDraw(mediaTime);
           schedule();
         });
         return;
       }
-      fallbackTimer = window.setInterval(() => safeDraw(video.currentTime), 33);
+      if (!fallbackTimer) {
+        fallbackTimer = window.setInterval(() => {
+          if (disposed || isPausedByHost()) {
+            stopSchedule();
+            return;
+          }
+          if (video.paused || video.ended) {
+            stopFrameLoop();
+            return;
+          }
+          safeDraw(video.currentTime);
+        }, 33);
+      }
     };
 
     try {
       hideCanvas();
-      gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, powerPreference: "high-performance" });
+      gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, powerPreference: "low-power" });
       if (!gl) throw new Error("WebGL2 unavailable");
       canvas.addEventListener("webglcontextlost", onContextLost);
       programEasu = link(gl, VERTEX_SHADER, EASU_SHADER);
@@ -1126,8 +1279,13 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.BLEND);
-      drawOnce();
-      schedule();
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      if (video.paused || video.ended) {
+        if (!video.ended) drawOnce();
+      } else {
+        schedule();
+        if (!video.requestVideoFrameCallback) drawOnce();
+      }
     } catch (error) {
       console.error("[super-resolution] init failed", error);
       setFailed(true);
@@ -1137,7 +1295,10 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
 
     if (disposed) return;
     video.addEventListener("loadeddata", drawOnce);
-    video.addEventListener("playing", drawOnce);
+    video.addEventListener("play", onPlay);
+    video.addEventListener("playing", onPlay);
+    video.addEventListener("pause", onPauseOrEnded);
+    video.addEventListener("ended", onPauseOrEnded);
     video.addEventListener("seeking", invalidateFrame);
     video.addEventListener("seeked", drawOnce);
     video.addEventListener("emptied", invalidateFrame);
@@ -1145,6 +1306,7 @@ export default function SuperResolutionCanvas({ videoRef, fit = "contain", activ
     video.addEventListener("resize", onSizeDirty);
     window.addEventListener("resize", onSizeDirty);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    unsubNativePip = subscribeNativePip(onVisibilityChange);
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(onSizeDirty);
       resizeObserver.observe(video);

@@ -2,7 +2,7 @@ import type { Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, Rea
 import { Button } from "../../shared/ui/ios/controls";
 import { fmt } from "../../shared/api/api";
 import type { Post } from "../../shared/api/types";
-import { useStore, type Toast } from "../../shared/model/store";
+import { useNavigationActions, usePreferences, useSourceState, type Toast } from "../../shared/model/store";
 import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
 import { BufferingIndicator, PlaybackProgress, playbackLockRightInset, type PlaybackClock } from "../playback";
 import {
@@ -18,7 +18,7 @@ import "../../styles/video-details.css";
 import { tr } from "../../shared/i18n";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/demoSource";
 import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
-import { LanHandoffIcon } from "../settings/LanHandoffModal";
+import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
 function MobileTagHint() {
   const tagHint = useTagHint();
@@ -32,6 +32,7 @@ function MobileTagHint() {
 
 type Props = {
   isActive: boolean;
+  pageActive?: boolean;
   isDesktop: boolean;
   fs: boolean;
   clean: boolean;
@@ -98,7 +99,7 @@ type Props = {
 };
 
 export default function FeedItemChrome({
-  isActive, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
+  isActive, pageActive = true, isDesktop, fs, clean, controlsLocked, idle, rotated, mode, kind, title, index, effectiveLength, bottomInset,
   curEp, duration, meta, post, desktopScrubbing = false,
   landscapeVideo, capsuleOn, zoom, setZoom,
   liked, collected, likePending, collectPending, heartBurst, likeCount, collectCount,
@@ -107,7 +108,9 @@ export default function FeedItemChrome({
   muted, onToggleMuted, swipeEnabled, swipeEp, onToggleSwipe, onLock,
   onBarDown, onBarMove, onBarUp, onRetryStream, topTools,
 }: Props) {
-  const { capabilities, hiddenPlaybackButtons, push, activeSource } = useStore();
+  const { capabilities, activeSource } = useSourceState();
+  const { hiddenPlaybackButtons } = usePreferences();
+  const { push } = useNavigationActions();
   const isHidden = (button: PlaybackButton) => !isDesktop
     && !isPlaybackButtonAlwaysVisible(button)
     && hiddenPlaybackButtons.includes(button);
@@ -128,6 +131,8 @@ export default function FeedItemChrome({
     (swipeEnabled && capabilities.detail.episodes && !isHidden("swipeEpisode")) || !isHidden("fullscreen");
   const legacyPct = barPct ?? (scrub ? scrub.pct / 100 : null);
   const scrubbing = isActive && (isScrubbing ?? legacyPct !== null);
+  const effectiveActive = isActive && pageActive;
+  const progressActive = effectiveActive && (!idle || scrubbing);
 
   return (
     <>
@@ -202,7 +207,7 @@ export default function FeedItemChrome({
 
       {/* Mobile social actions and the playback settings entry. */}
       {!fs && !clean && !isDesktop && (
-        <div className="mobile-idle-chrome mobile-video-action-rail absolute z-30 flex flex-col items-center gap-[10px]"
+        <div className="mobile-idle-chrome mobile-video-action-rail absolute z-30 flex flex-col items-center gap-[10px] pointer-events-none"
           style={{ right: "calc(var(--feed-sar, var(--sar, 0px)) + 12px)", bottom: `calc(var(--mobile-feed-sab, var(--sab, 0px)) + ${bottomInset}px + var(--mobile-action-rail-clearance, 108px))` }}>
           {!isHidden("like") && <Button onClick={() => void onLike()} disabled={likePending} aria-busy={likePending} className="mobile-action-like flex flex-col items-center gap-1 pressable" aria-pressed={liked} aria-label={tr("common.likes")}>
             {liked ? <IHeartF size={27} className="text-neon" /> : <IHeart size={27} className="hg-ink hg-ov-shadow" />}
@@ -370,21 +375,22 @@ export default function FeedItemChrome({
                   boxShadow: scrubbing ? "0 2px 10px rgba(0,0,0,.48)" : "0 1px 4px rgba(0,0,0,.45)",
                   transition: "height .16s cubic-bezier(.2,0,0,1), background-color .16s ease, box-shadow .16s ease",
                 }}>
-                <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} className="h-full rounded-full"
+                <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={progressActive} className="h-full rounded-full"
                   style={{
-                    background: scrubbing ? "#fff" : "rgba(255,255,255,.72)",
-                    boxShadow: scrubbing ? "0 0 10px rgba(255,255,255,.55)" : "none",
-                    transition: scrubbing ? "none" : "transform .25s linear, background-color .16s ease",
+                    background: scrubbing ? "var(--dyn-video-accent, #fff)" : "var(--dyn-video-accent-soft, rgba(255,255,255,.72))",
+                    boxShadow: scrubbing ? "0 0 10px var(--dyn-video-accent-glow, rgba(255,255,255,.55))" : "none",
+                    transition: scrubbing ? "none" : "background-color .16s ease",
                   }} />
               </div>
-              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} position
-                className="absolute top-1/2 rounded-full bg-white pointer-events-none"
+              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={progressActive} position
+                className="absolute top-1/2 rounded-full pointer-events-none"
                 style={{
                   width: scrubbing ? 14 : 7,
                   height: scrubbing ? 14 : 7,
+                  background: "var(--dyn-video-accent, #fff)",
                   transform: "translate(-50%, -50%)",
-                  boxShadow: scrubbing ? "0 0 0 4px rgba(255,255,255,.24), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
-                  transition: "width .14s ease, height .14s ease, box-shadow .14s ease",
+                  boxShadow: scrubbing ? "0 0 0 4px var(--dyn-video-accent-ring, rgba(255,255,255,.24)), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
+                  transition: "width .14s ease, height .14s ease, box-shadow .14s ease, background-color .16s ease",
                 }} />
               {scrubbing && <ScrubTimePill previewStore={scrubPreview} fallbackPct={legacyPct} duration={duration} />}
             </div>}
@@ -431,9 +437,9 @@ export default function FeedItemChrome({
           </Button>
         </div>
       )}
-      {isActive && !playbackDisabled && waiting && !err && !paused && (
+      {effectiveActive && !playbackDisabled && waiting && !err && !paused && (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-          <BufferingIndicator />
+          <BufferingIndicator active={effectiveActive} />
         </div>
       )}
       {isActive && err && (

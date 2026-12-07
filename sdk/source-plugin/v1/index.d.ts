@@ -3,6 +3,17 @@
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
+export type HlsUnwrapEncoding = "flag-zlib" | "raw" | "zlib";
+
+export interface HlsUnwrapConfig {
+  /** 从 PNG 响应的自定义辅助 chunk 提取 HLS 播放列表或分片字节。 */
+  kind: "png-chunk";
+  /** 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 类型名（如 `hlSd`）。 */
+  chunk: string;
+  /** chunk 载荷编码：`flag-zlib`（首字节 0x00 原文 / 0x01 zlib）、`raw` 或 `zlib`。 */
+  encoding: HlsUnwrapEncoding;
+}
+
 export interface SourceManifest {
   schemaVersion: 1;
   /** 发布后保留此 ID；同 ID 更新会继承源的本地状态。 */
@@ -14,13 +25,21 @@ export interface SourceManifest {
   author?: string;
   runtime: { kind: "quickjs"; entry?: string };
   network?: {
+    /** 业务 API 固定线路或受限子域通配符（https://*.example.com，至少两级域名）；最多 64 项。 */
     origins?: string[];
+    /** 媒体/CDN 域名或受限子域通配符（https://*.example.com）；最多 64 项。 */
     mediaOrigins?: string[];
+    /** 镜像发布页精确 HTTPS origin（不支持通配符）；最多 16 项。 */
     publishOrigins?: string[];
   };
   capabilities: SourceCapabilities;
-  media?: { imageDecrypt?: { algorithm: "aes-128-cbc"; key: string; iv: string } };
-  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[] };
+  media?: {
+    imageDecrypt?: { algorithm: "aes-128-cbc"; key: string; iv: string };
+    /** 可选；仅在 HLS 播放列表或分片封装在 PNG 辅助 chunk 时声明。 */
+    hlsUnwrap?: HlsUnwrapConfig;
+  };
+  /** List sort options for the channel sort menu (see `catalogSortDefaultKey`). */
+  catalog?: { shortcuts?: CatalogShortcut[]; channels?: CatalogChannel[]; sorts?: CatalogSort[] };
   links?: { videoIdPathPattern?: string };
   account?: SourceAccountConfig;
 }
@@ -272,6 +291,12 @@ export interface SourceVideoDetail {
   last_ep_at?: number;
   tracking_episodes?: Record<string, { video_id?: string | number }>;
 }
+export interface SourcePlaybackHeaders {
+  /** 仅接受合法 https:// 地址（无控制字符、认证信息或私网主机），由宿主媒体代理附带。 */
+  Referer?: string;
+  /** 仅接受单行可打印 ASCII（最多 256 字节），由宿主媒体代理附带。 */
+  "User-Agent"?: string;
+}
 export interface SourcePlayback {
   id: SourceId | string;
   ep?: number | string;
@@ -283,6 +308,8 @@ export interface SourcePlayback {
   video_url?: string;
   video_url_hevc?: string;
   streams?: { main?: string; hevc?: string; preview?: string };
+  /** 可选流媒体请求头白名单（仅允许 Referer 与 User-Agent，其余头会被宿主静默丢弃）。 */
+  headers?: SourcePlaybackHeaders;
 }
 
 export interface SourcePost {
@@ -447,11 +474,18 @@ export interface SourceAccountHistory {
   updated_at?: string;
 }
 
-export type SourceMethod<Input, Output> = (input: Input, runtime: SourceHost) => Output;
+export type SourceMethod<Input, Output> = (input: Input, runtime: SourceHost) => Output | Promise<Output>;
 type NoInput = Record<string, never>;
 type ById = { id: SourceId };
 type ByEpisode = ById & { ep: number };
-type CategoryRequest = SourcePageRequest & { cate: string; sort?: string | null; jsonOnly?: boolean };
+type CategoryRequest = SourcePageRequest & {
+  cate: string;
+  /** Channel sort/tab key from `channel.sorts`, or `null` when the channel declares no `sorts`. */
+  sort?: string | null;
+  /** Active list sort key from top-level `catalog.sorts` (omitted when undeclared or called from preview/TV). */
+  order?: string | null;
+  jsonOnly?: boolean;
+};
 type WriteResult = JsonValue | void;
 
 /** 赋给 module.exports；在同一进程的不同调用之间不要依赖 JS 全局变量。 */

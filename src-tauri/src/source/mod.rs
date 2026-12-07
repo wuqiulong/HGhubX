@@ -1,12 +1,14 @@
 //! Sandboxed video-source plugin runtime, Ed25519 verification, share-code codec, and atomic store.
 
 pub(crate) mod auth;
+pub(crate) mod browser;
 pub(crate) mod commands;
 pub(crate) mod file_import;
 pub(crate) mod lan;
 pub(crate) mod manifest;
 pub(crate) mod peer_store;
 pub(crate) mod runtime;
+pub(crate) mod share_link;
 pub(crate) mod store;
 pub(crate) mod subscription;
 pub(crate) mod verify;
@@ -40,9 +42,9 @@ pub fn flush_kv() {
 
 #[allow(unused_imports)]
 pub(crate) use commands::{
-    accepts_persisted_line, active_allowed_origins, active_default_origin, active_image_decrypt,
-    active_origins, active_source_id, active_source_id_opt, active_supports_account, invoke_active,
-    invoke_active_with_fallback,
+    accepts_persisted_line, active_allowed_origins, active_default_origin, active_hls_unwrap,
+    active_image_decrypt, active_origins, active_source_id, active_source_id_opt,
+    active_supports_account, installed_source_origins, invoke_active, invoke_active_with_fallback,
 };
 
 #[cfg(test)]

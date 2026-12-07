@@ -30,6 +30,7 @@ import { useLongPress } from "../shared/ui/hooks/useLongPress";
 import OledBurnInGuard from "../shared/ui/OledBurnInGuard";
 import TvErrorBoundary from "./TvErrorBoundary";
 import { usePendingDeepLink } from "../shared/lib/deepLink";
+import { LiveSourceTransferProgress } from "../shared/ui/SourceTransferProgressCard";
 import {
   buildDemoOfflinePackageJson,
   DEMO_OFFLINE_SOURCE_ID,
@@ -204,7 +205,8 @@ export default function TvApp(){
   },[enabledNav,tab,defaultTab]);
   const current=stack[stack.length-1],playing=current?.kind==="player";
   const page=current?`${current.kind}:${contentKey(current.content)}`:tab;
-  useEffect(()=>{setCatalogPaused(playing);return()=>setCatalogPaused(false);},[playing]);
+  const searchActive=!needsSource&&!current&&tab==="search";
+  useEffect(()=>{setCatalogPaused(!searchActive);return()=>setCatalogPaused(true);},[searchActive]);
   const updateReady=tv.ready&&sourceState!==null;
   useEffect(()=>{
     if(updateReady)return watchUpdateChecks(()=>checkTvUpdate(false));
@@ -360,10 +362,11 @@ export default function TvApp(){
     {sourceSwitcherOpen&&sourceSwitchAvailable&&<TvSourceSwitcher onClose={()=>setSourceSwitcherOpen(false)} onManage={()=>{setSourceSwitcherOpen(false);setSettingsGroupRequest(prev=>({group:"sources",seq:(prev?.seq??0)+1}));navigate("settings");}}/>}
     {deepLink&&<TvModal id="tv-deep-link" title={tr("common.importSource")} onClose={()=>{if(!deepBusy){setDeepErr("");clearDeepLink();}}}>
       <code style={{display:"block",wordBreak:"break-all",marginBottom:14,opacity:.85}}>{deepLink}</code>
+      {deepBusy&&<div style={{marginBottom:12}}><LiveSourceTransferProgress kind="import" active={deepBusy}/></div>}
       {deepErr&&<p role="alert" style={{color:"#f87171",marginBottom:10}}>{deepErr}</p>}
       <div className="tv-options">
         <button data-tv-focus="dl-cancel" disabled={deepBusy} onClick={()=>{setDeepErr("");clearDeepLink();}}>{tr("common.cancel")}</button>
-        <button data-tv-focus="dl-go" disabled={deepBusy} onClick={()=>{setDeepBusy(true);setDeepErr("");void api.sourceImport(deepLink,true).then(()=>{window.dispatchEvent(new Event("hg:line-changed"));window.dispatchEvent(new Event("hg:source-changed"));clearDeepLink();}).catch(e=>setDeepErr(formatSourceImportError(e).message)).finally(()=>setDeepBusy(false));}}>{deepBusy?tr("common.importing"):tr("common.import")}</button>
+        <button data-tv-focus="dl-go" disabled={deepBusy} onClick={()=>{setDeepBusy(true);setDeepErr("");void api.sourceResolveImport(deepLink,true).then(res=>{if(res.kind==="subscription")throw new Error(tr("error.sourceSubscriptionNotSupportedDirect"));if(res.kind==="bundleImported"&&!res.imported.length)throw new Error(res.failed[0]?formatSourceImportError(res.failed[0].error).message:tr("common.failed"));window.dispatchEvent(new Event("hg:line-changed"));window.dispatchEvent(new Event("hg:source-changed"));clearDeepLink();}).catch(e=>setDeepErr(formatSourceImportError(e).message)).finally(()=>setDeepBusy(false));}}>{deepBusy?tr("common.importing"):tr("common.import")}</button>
       </div>
     </TvModal>}
     {incomingHandoff&&(()=>{

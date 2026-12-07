@@ -4,7 +4,7 @@ import {
   type SourceStateSnapshot, type SubscriptionPreview, type SubscriptionSiteInput,
 } from "../../shared/api/api";
 import { formatSourceImportError, formatUserError } from "../../shared/api/errorFormat";
-import { useStore } from "../../shared/model/store";
+import { useToast } from "../../shared/model/store";
 import { Button, Surface, TextArea } from "../../shared/ui/ios/controls";
 import ProjectFeedbackButton from "../../shared/ui/ProjectFeedbackButton";
 import AppUpdateDot from "../../shared/ui/AppUpdateDot";
@@ -12,6 +12,9 @@ import { ILink, IScan, ISettings, Logo } from "../../shared/ui/icons";
 import { formatI18nList, formatNamedError, N_, tr } from "../../shared/i18n";
 import { pasteText } from "../../shared/lib/clipboard";
 import { buildDemoOfflinePackageJson } from "../../shared/lib/demoSource";
+import { LiveSourceTransferProgress, SourceTransferSpinner } from "../../shared/ui/SourceTransferProgressCard";
+
+const DIRECT_PASTE_IMPORT_BYTES = 64 * 1024;
 
 const SubscriptionPicker = lazy(() => import("../../features/settings/SubscriptionPicker"));
 const TvQrSyncModal = lazy(() => import("../../features/settings/TvQrSyncModal"));
@@ -26,7 +29,7 @@ export default function SourceOnboarding({
   onChanged: () => void;
   onOpenSettings: () => void;
 }) {
-  const { toast } = useStore();
+  const toast = useToast();
   const updateDescription = useId();
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -44,17 +47,39 @@ export default function SourceOnboarding({
     onChanged();
   };
 
-  const doImport = async (inputOverride?: string) => {
+  const doImport = async (inputOverride?: string, alreadyBusy = false) => {
     const fromOverride = typeof inputOverride === "string";
     const raw = (fromOverride ? inputOverride : draft).trim();
-    if (!raw || busy) return;
-    setBusy(true);
+    if (!raw || (!alreadyBusy && busy)) return;
+    if (!alreadyBusy) setBusy(true);
     setError("");
     setErrorNetwork(false);
     try {
       const res = await api.sourceResolveImport(raw, true);
       if (res.kind === "subscription") {
         setSubscription(res.preview);
+        return;
+      }
+      if (res.kind === "bundleImported") {
+        const failedNote = res.failed.length > 0
+          ? tr(
+              "app.sitesFailedToImport",
+              res.failed.length,
+              formatI18nList(res.failed.map((f) => formatNamedError(f.name, formatSourceImportError(f.error).message))),
+            )
+          : "";
+        if (!res.imported.length) {
+          setError(failedNote || tr("common.failed"));
+          return;
+        }
+        if (!fromOverride) setDraft("");
+        toast(
+          res.failed.length > 0
+            ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
+            : tr("app.importedVideoSources", res.imported.length),
+          res.failed.length > 0 ? "info" : "ok",
+        );
+        notify();
         return;
       }
       if (!fromOverride) setDraft("");
@@ -105,8 +130,13 @@ export default function SourceOnboarding({
   const pasteClipboard = async () => {
     try {
       const text = (await pasteText()).trim();
-      if (text) setDraft(text);
-      else toast(tr("source.clipboardIsEmpty"), "info");
+      if (!text) {
+        toast(tr("source.clipboardIsEmpty"), "info");
+      } else if (text.length > DIRECT_PASTE_IMPORT_BYTES) {
+        void doImport(text);
+      } else {
+        setDraft(text);
+      }
     } catch {
       toast(tr("source.failedToReadClipboardPleasePaste"), "info");
     }
@@ -114,12 +144,16 @@ export default function SourceOnboarding({
 
   const onFilePick = async (file: File | undefined) => {
     if (!file || busy) return;
+    setBusy(true);
+    setError("");
+    setErrorNetwork(false);
     let raw = "";
     try {
       raw = (await file.text()).trim();
     } catch {
       setErrorNetwork(false);
       setError(tr("app.failedToReadFile"));
+      setBusy(false);
       return;
     } finally {
       if (fileRef.current) fileRef.current.value = "";
@@ -127,9 +161,10 @@ export default function SourceOnboarding({
     if (!raw) {
       setErrorNetwork(false);
       setError(tr("app.theSourceFileIsEmpty"));
+      setBusy(false);
       return;
     }
-    await doImport(raw);
+    await doImport(raw, true);
   };
 
   const activateExisting = async (id: string, name: string) => {
@@ -198,6 +233,7 @@ export default function SourceOnboarding({
             {subscription ? (
               <>
                 {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
+                <LiveSourceTransferProgress kind="import" active={busy} />
                 <Suspense fallback={null}>
                   <SubscriptionPicker
                     preview={subscription}
@@ -244,12 +280,18 @@ export default function SourceOnboarding({
                     )}
                   </div>
                 )}
+                <LiveSourceTransferProgress kind="import" active={busy} />
                 <Button
                   disabled={busy || !draft.trim()}
                   onClick={() => void doImport()}
                   className="w-full min-h-11 rounded-(--r-ctl) brand-grad text-[14px] font-semibold text-on-primary pressable disabled:opacity-50"
                 >
-                  {busy ? tr("common.importing") : tr("common.import")}
+                  {busy ? (
+                    <span className="inline-flex items-center justify-center gap-2">
+                      <SourceTransferSpinner size="sm" tone="on-primary" />
+                      <span>{tr("common.importing")}</span>
+                    </span>
+                  ) : tr("common.import")}
                 </Button>
               </>
             )}

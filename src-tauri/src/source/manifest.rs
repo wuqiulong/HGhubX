@@ -9,12 +9,22 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const SHARE_CODE_PREFIX: &str = "hghubx-src://";
+pub const SHARE_BUNDLE_PREFIX: &str = "hghubx-bundle://";
+pub const SHARE_BUNDLE_VERSION: u32 = 1;
+pub const SHARE_BUNDLE_INDEX_VERSION: u32 = 2;
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const SUPPORTED_API_VERSION: &str = "1";
-pub const MAX_SHARE_CODE_BYTES: usize = 512 * 1024;
-pub const MAX_PACKAGE_JSON_BYTES: usize = 512 * 1024;
-pub const MAX_CODE_BYTES: usize = 256 * 1024;
-pub const MAX_ORIGINS: usize = 16;
+pub const MAX_SHARE_CODE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_IMPORT_PAYLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_SHARE_LINK_PAYLOAD_BYTES: usize = MAX_IMPORT_PAYLOAD_BYTES;
+pub const SHARE_LINK_CHUNK_MAX_COMPRESSED_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_SHARE_BUNDLE_SOURCES: usize = 1000;
+pub const MAX_SHARE_BUNDLE_PARTS: usize = 32;
+pub const MAX_SHARE_BUNDLE_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PACKAGE_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ORIGINS: usize = 64;
+pub const MAX_PUBLISH_ORIGINS: usize = 16;
 pub const MAX_UPDATE_URLS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,9 +118,51 @@ pub struct ImageDecryptConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct HlsUnwrapConfig {
+    pub kind: String,
+    pub chunk: String,
+    pub encoding: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsUnwrapEncoding {
+    /// Byte 0 is compression flag (`0x00` raw, `0x01` zlib); remainder is payload.
+    FlagZlib,
+    /// Entire chunk payload is raw HLS playlist or segment bytes.
+    Raw,
+    /// Entire chunk payload is zlib-compressed HLS playlist or segment bytes.
+    Zlib,
+}
+
+impl HlsUnwrapEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FlagZlib => "flag-zlib",
+            Self::Raw => "raw",
+            Self::Zlib => "zlib",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HlsUnwrapSpec {
+    pub chunk: [u8; 4],
+    pub encoding: HlsUnwrapEncoding,
+}
+
+impl HlsUnwrapSpec {
+    pub fn chunk_str(&self) -> &str {
+        std::str::from_utf8(&self.chunk).unwrap_or("????")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceMediaConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_decrypt: Option<ImageDecryptConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_unwrap: Option<HlsUnwrapConfig>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -203,6 +255,8 @@ pub struct SourceCatalogConfig {
     pub shortcuts: Vec<CatalogShortcut>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<CatalogChannel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorts: Vec<CatalogSort>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -381,20 +435,25 @@ impl SourcePackage {
     }
 }
 
-/// Encode a `SourcePackage` as a Legado-style clipboard share code (`hghubx-src://<gzip+b64url>`).
-pub fn encode_share_code(pkg: &SourcePackage) -> Result<String, String> {
-    let raw = serde_json::to_vec(pkg)
-        .map_err(|e| crate::i18n_err::fmt1("error.sourceSerializeFailed", e))?;
+/// Encode pre-serialized compact `SourcePackage` JSON bytes as `hghubx-src://<gzip+b64url>`.
+pub fn encode_share_code_from_raw_json(raw: &[u8]) -> Result<String, String> {
     if raw.len() > MAX_PACKAGE_JSON_BYTES {
         return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
     }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    enc.write_all(&raw)
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(3));
+    enc.write_all(raw)
         .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
     let gz = enc
         .finish()
         .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
     Ok(format!("{SHARE_CODE_PREFIX}{}", B64_URL.encode(gz)))
+}
+
+/// Encode a `SourcePackage` as a Legado-style clipboard share code (`hghubx-src://<gzip+b64url>`).
+pub fn encode_share_code(pkg: &SourcePackage) -> Result<String, String> {
+    let raw = serde_json::to_vec(pkg)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceSerializeFailed", e))?;
+    encode_share_code_from_raw_json(&raw)
 }
 
 /// Decode either a `hghubx-src://` share code or raw JSON text into a `SourcePackage`.
@@ -431,6 +490,353 @@ pub fn decode_package_input(raw: &str) -> Result<SourcePackage, String> {
             .map_err(|e| crate::i18n_err::fmt1("error.sourceInvalidJson", e));
     }
     Err(crate::i18n_err::key("error.sourceUnrecognizedFormat"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceShareBundle {
+    pub bundle_version: u32,
+    pub sources: Vec<SourcePackage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareBundleIndex {
+    pub bundle_version: u32,
+    pub parts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_sources: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DecodedShareBundle {
+    Sources(Vec<SourcePackage>),
+    Index(ShareBundleIndex),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareBundleVersionProbe {
+    bundle_version: u32,
+}
+
+const BUNDLE_V1_PREFIX: &[u8] = b"{\"bundleVersion\":1,\"sources\":[";
+const BUNDLE_V1_SUFFIX: &[u8] = b"]}";
+
+fn compress_share_bundle_json(raw: &[u8]) -> Result<String, String> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(3));
+    enc.write_all(raw)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    let gz = enc
+        .finish()
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    Ok(format!("{SHARE_BUNDLE_PREFIX}{}", B64_URL.encode(gz)))
+}
+
+fn assemble_bundle_v1_json(serialized_pkgs: &[Vec<u8>]) -> Vec<u8> {
+    let inner_bytes: usize = serialized_pkgs.iter().map(Vec::len).sum();
+    let commas = serialized_pkgs.len().saturating_sub(1);
+    let mut raw = Vec::with_capacity(
+        BUNDLE_V1_PREFIX.len() + inner_bytes + commas + BUNDLE_V1_SUFFIX.len(),
+    );
+    raw.extend_from_slice(BUNDLE_V1_PREFIX);
+    for (idx, item) in serialized_pkgs.iter().enumerate() {
+        if idx > 0 {
+            raw.push(b',');
+        }
+        raw.extend_from_slice(item);
+    }
+    raw.extend_from_slice(BUNDLE_V1_SUFFIX);
+    raw
+}
+
+fn encode_json_range_chunks(slice: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < slice.len() {
+        let end = slice.len();
+        let full_raw = assemble_bundle_v1_json(&slice[start..end]);
+        let full_encoded = compress_share_bundle_json(&full_raw)?;
+        let (chosen_end, chosen_payload) =
+            if full_encoded.len() <= SHARE_LINK_CHUNK_MAX_COMPRESSED_BYTES {
+                (end, full_encoded)
+            } else if end - start == 1 {
+                if full_encoded.len() > MAX_SHARE_LINK_PAYLOAD_BYTES {
+                    return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+                }
+                (end, full_encoded)
+            } else {
+                let mut best_end = start + 1;
+                let mut best_payload =
+                    compress_share_bundle_json(&assemble_bundle_v1_json(&slice[start..best_end]))?;
+                if best_payload.len() > MAX_SHARE_LINK_PAYLOAD_BYTES {
+                    return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+                }
+                let mut lo = start + 2;
+                let mut hi = end - 1;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let cand =
+                        compress_share_bundle_json(&assemble_bundle_v1_json(&slice[start..mid]))?;
+                    if cand.len() <= SHARE_LINK_CHUNK_MAX_COMPRESSED_BYTES {
+                        best_end = mid;
+                        best_payload = cand;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                (best_end, best_payload)
+            };
+        out.push(chosen_payload);
+        if out.len() > MAX_SHARE_BUNDLE_PARTS {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        start = chosen_end;
+    }
+    Ok(out)
+}
+
+/// Pack pre-serialized `SourcePackage` JSON buffers into one or more compressed `hghubx-bundle://`
+/// (`bundleVersion: 1`) chunks, compressing independent JSON-budget slices in parallel.
+pub fn encode_share_bundle_chunks_from_raw_with_progress<F>(
+    serialized: &[Vec<u8>],
+    on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: Fn(usize, usize, u8) + Sync,
+{
+    if serialized.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceSelectAtLeastOne"));
+    }
+    if serialized.len() > MAX_SHARE_BUNDLE_SOURCES {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareLimitExceeded",
+            MAX_SHARE_BUNDLE_SOURCES,
+        ));
+    }
+    for bytes in serialized {
+        if bytes.len() > MAX_PACKAGE_JSON_BYTES {
+            return Err(crate::i18n_err::key("error.sourceSizeLimitExceeded"));
+        }
+    }
+
+    let total = serialized.len();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < total {
+        let mut end = start;
+        let mut json_len = BUNDLE_V1_PREFIX.len() + BUNDLE_V1_SUFFIX.len();
+        while end < total {
+            let extra = serialized[end].len() + usize::from(end > start);
+            if end > start && json_len + extra > MAX_SHARE_BUNDLE_JSON_BYTES {
+                break;
+            }
+            json_len += extra;
+            end += 1;
+        }
+        ranges.push((start, end));
+        if ranges.len() > MAX_SHARE_BUNDLE_PARTS {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        start = end;
+    }
+
+    if ranges.len() == 1 {
+        let chunks = encode_json_range_chunks(serialized)?;
+        on_progress(total, total, 25);
+        return Ok(chunks);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(ranges.len())
+        .min(6);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let packed_sources = std::sync::atomic::AtomicUsize::new(0);
+    type ChunkSlot = Option<Result<Vec<String>, String>>;
+    let results: std::sync::Mutex<Vec<ChunkSlot>> =
+        std::sync::Mutex::new(vec![None; ranges.len()]);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let ranges_ref = &ranges;
+            let next_ref = &next_idx;
+            let packed_ref = &packed_sources;
+            let results_ref = &results;
+            let prog_ref = &on_progress;
+            scope.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= ranges_ref.len() {
+                    break;
+                }
+                let (s, e) = ranges_ref[idx];
+                let res = encode_json_range_chunks(&serialized[s..e]);
+                let ok = res.is_ok();
+                if let Ok(mut guard) = results_ref.lock() {
+                    guard[idx] = Some(res);
+                }
+                if ok {
+                    let done = packed_ref
+                        .fetch_add(e - s, std::sync::atomic::Ordering::Relaxed)
+                        + (e - s);
+                    let pct = 15 + ((done * 10) / total) as u8;
+                    prog_ref(done.min(total), total, pct.min(25));
+                }
+            });
+        }
+    });
+
+    let mut chunks = Vec::new();
+    let slots = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    for slot in slots {
+        let part_chunks = slot.unwrap_or_else(|| Err(crate::i18n_err::key("error.sourceShareBundleEmpty")))?;
+        chunks.extend(part_chunks);
+        if chunks.len() > MAX_SHARE_BUNDLE_PARTS {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+    }
+    on_progress(total, total, 25);
+    Ok(chunks)
+}
+
+/// Encode a `bundleVersion: 2` multi-part share index referencing validated `shz.al` part links.
+pub fn encode_share_bundle_index(parts: &[String], total_sources: usize) -> Result<String, String> {
+    if parts.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    if parts.len() > MAX_SHARE_BUNDLE_PARTS {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareBundleTooManyParts",
+            MAX_SHARE_BUNDLE_PARTS,
+        ));
+    }
+    let mut validated = Vec::with_capacity(parts.len());
+    for part in parts {
+        validated.push(super::share_link::validate_share_part_url(part)?);
+    }
+    let raw = serde_json::to_vec(&ShareBundleIndex {
+        bundle_version: SHARE_BUNDLE_INDEX_VERSION,
+        parts: validated,
+        total_sources: Some(total_sources),
+    })
+    .map_err(|e| crate::i18n_err::fmt1("error.sourceSerializeFailed", e))?;
+    compress_share_bundle_json(&raw)
+}
+
+fn validate_share_bundle(bundle: SourceShareBundle) -> Result<Vec<SourcePackage>, String> {
+    if bundle.bundle_version != SHARE_BUNDLE_VERSION {
+        return Err(crate::i18n_err::key(
+            "error.sourceShareBundleUnsupportedVersion",
+        ));
+    }
+    if bundle.sources.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    if bundle.sources.len() > MAX_SHARE_BUNDLE_SOURCES {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareBundleTooMany",
+            MAX_SHARE_BUNDLE_SOURCES,
+        ));
+    }
+    Ok(bundle.sources)
+}
+
+fn validate_share_bundle_index(index: ShareBundleIndex) -> Result<ShareBundleIndex, String> {
+    if index.bundle_version != SHARE_BUNDLE_INDEX_VERSION {
+        return Err(crate::i18n_err::key(
+            "error.sourceShareBundleUnsupportedVersion",
+        ));
+    }
+    if index.parts.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    if index.parts.len() > MAX_SHARE_BUNDLE_PARTS {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceShareBundleTooManyParts",
+            MAX_SHARE_BUNDLE_PARTS,
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(index.parts.len());
+    let mut validated = Vec::with_capacity(index.parts.len());
+    for part in &index.parts {
+        let safe = super::share_link::validate_share_part_url(part)?;
+        if seen.insert(safe.clone()) {
+            validated.push(safe);
+        }
+    }
+    if validated.is_empty() {
+        return Err(crate::i18n_err::key("error.sourceShareBundleEmpty"));
+    }
+    Ok(ShareBundleIndex {
+        bundle_version: index.bundle_version,
+        parts: validated,
+        total_sources: index.total_sources,
+    })
+}
+
+fn decode_bundle_json_with_version(
+    bytes: &[u8],
+    bundle_version: u32,
+) -> Result<DecodedShareBundle, String> {
+    match bundle_version {
+        SHARE_BUNDLE_VERSION => {
+            let bundle = serde_json::from_slice::<SourceShareBundle>(bytes)
+                .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e))?;
+            validate_share_bundle(bundle).map(DecodedShareBundle::Sources)
+        }
+        SHARE_BUNDLE_INDEX_VERSION => {
+            let index = serde_json::from_slice::<ShareBundleIndex>(bytes)
+                .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e))?;
+            validate_share_bundle_index(index).map(DecodedShareBundle::Index)
+        }
+        _ => Err(crate::i18n_err::key(
+            "error.sourceShareBundleUnsupportedVersion",
+        )),
+    }
+}
+
+fn decode_bundle_json_slice(bytes: &[u8]) -> Result<DecodedShareBundle, String> {
+    let probe = serde_json::from_slice::<ShareBundleVersionProbe>(bytes)
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceShareCodeInvalidContent", e))?;
+    decode_bundle_json_with_version(bytes, probe.bundle_version)
+}
+
+/// Decode a multi-source share bundle (`hghubx-bundle://` or bundle JSON, v1 sources or v2 index),
+/// returning `Ok(None)` when the input is not a bundle so callers can continue single-package decoding.
+pub fn decode_share_bundle_entry(raw: &str) -> Result<Option<DecodedShareBundle>, String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if let Some(rest) = trimmed.strip_prefix(SHARE_BUNDLE_PREFIX) {
+        if trimmed.len() > MAX_IMPORT_PAYLOAD_BYTES {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+        let gz = B64_URL
+            .decode(compact.as_bytes())
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeInvalidBase64"))?;
+        let decoder = GzDecoder::new(&gz[..]);
+        let mut out = Vec::new();
+        decoder
+            .take(MAX_SHARE_BUNDLE_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| crate::i18n_err::key("error.sourceShareCodeDecompressFailed"))?;
+        if out.len() > MAX_SHARE_BUNDLE_JSON_BYTES {
+            return Err(crate::i18n_err::key("error.sourceSharePayloadTooLarge"));
+        }
+        return decode_bundle_json_slice(&out).map(Some);
+    }
+    if trimmed.starts_with('{')
+        && trimmed.len() <= MAX_SHARE_BUNDLE_JSON_BYTES
+        && trimmed.contains("\"bundleVersion\"")
+        && (trimmed.contains("\"sources\"") || trimmed.contains("\"parts\""))
+    {
+        if let Ok(probe) = serde_json::from_str::<ShareBundleVersionProbe>(trimmed) {
+            return decode_bundle_json_with_version(trimmed.as_bytes(), probe.bundle_version)
+                .map(Some);
+        }
+    }
+    Ok(None)
 }
 
 pub fn parse_semver(version: &str) -> Option<(u32, u32, u32)> {
@@ -803,7 +1209,101 @@ pub fn validate_account_config(account: &SourceAccountConfig) -> Result<(), Stri
     Ok(())
 }
 
-fn validate_origin_list(label: &str, list: &[String], max: usize) -> Result<(), String> {
+/// Parses a strict HTTPS wildcard origin pattern (`https://*.example.com`) and returns the
+/// normalized lowercase base domain (`example.com`).
+///
+/// Rejects non-HTTPS schemes, ports, paths, queries, fragments, userinfo, nested wildcards,
+/// single-label TLDs (`https://*.com`), IP literals, internal webview hosts, and local suffixes.
+pub(crate) fn parse_wildcard_origin(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = raw
+        .get(..10)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://*."))
+        .map(|_| &raw[10..])?;
+    if rest.is_empty()
+        || rest.len() > 253
+        || rest.starts_with('.')
+        || rest.ends_with('.')
+        || !rest.is_ascii()
+    {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if lower.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("https://{lower}")).ok()?;
+    if !matches!(parsed.host(), Some(url::Host::Domain(host)) if host == lower.as_str()) {
+        return None;
+    }
+    if crate::network_policy::is_internal_webview_host(&lower) {
+        return None;
+    }
+    if ["localhost", "local", "internal", "home.arpa"]
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+    {
+        return None;
+    }
+    Some(lower)
+}
+
+pub(crate) fn is_wildcard_origin(raw: &str) -> bool {
+    parse_wildcard_origin(raw).is_some()
+}
+
+pub(crate) fn origin_entry_matches(target: &url::Url, entry: &str) -> bool {
+    if let Some(base_domain) = parse_wildcard_origin(entry) {
+        if target.scheme() != "https" || target.port().is_some() {
+            return false;
+        }
+        let Some(url::Host::Domain(raw_host)) = target.host() else {
+            return false;
+        };
+        let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        let suffix_len = base_domain.len() + 1;
+        return host.len() > suffix_len
+            && host.ends_with(&base_domain)
+            && host.as_bytes()[host.len() - suffix_len] == b'.'
+            && !host.starts_with('.')
+            && !host[..host.len() - suffix_len].ends_with('.');
+    }
+    let target_origin = target.origin().ascii_serialization();
+    url::Url::parse(entry)
+        .ok()
+        .is_some_and(|u| u.origin().ascii_serialization().eq_ignore_ascii_case(&target_origin))
+}
+
+fn validate_origin_list(
+    label: &str,
+    list: &[String],
+    max: usize,
+    allow_wildcard: bool,
+) -> Result<(), String> {
     if list.len() > max {
         return Err(crate::i18n_err::fmt2(
             "error.sourceFieldCountExceeded",
@@ -812,6 +1312,34 @@ fn validate_origin_list(label: &str, list: &[String], max: usize) -> Result<(), 
         ));
     }
     for raw in list {
+        if allow_wildcard
+            && raw
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://*."))
+        {
+            let Some(base) = parse_wildcard_origin(raw) else {
+                return Err(crate::i18n_err::fmt3(
+                    "error.sourceFieldInvalidUrl",
+                    label,
+                    raw,
+                    crate::i18n_err::key("error.targetUrlInvalid"),
+                ));
+            };
+            crate::network_policy::parse_target_with_mode(&format!("https://{base}"), true)
+                .map_err(|e| crate::i18n_err::fmt3("error.sourceFieldInvalidUrl", label, raw, e))?;
+            continue;
+        }
+        if allow_wildcard
+            && raw
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://*."))
+        {
+            return Err(crate::i18n_err::fmt2(
+                "error.sourceFieldHttpsOnly",
+                label,
+                raw,
+            ));
+        }
         let parsed = crate::network_policy::parse_target(raw)
             .map_err(|e| crate::i18n_err::fmt3("error.sourceFieldInvalidUrl", label, raw, e))?;
         if parsed.scheme() != "https" {
@@ -876,14 +1404,26 @@ pub fn validate_package(pkg: &SourcePackage) -> Result<(), String> {
     if pkg.code.len() > MAX_CODE_BYTES {
         return Err(crate::i18n_err::key("error.sourceCodeSizeExceeded"));
     }
-    validate_origin_list("network.origins", &pkg.manifest.network.origins, MAX_ORIGINS)?;
-    validate_origin_list("network.mediaOrigins", &pkg.manifest.network.media_origins, MAX_ORIGINS)?;
-    validate_origin_list("network.publishOrigins", &pkg.manifest.network.publish_origins, MAX_ORIGINS)?;
-    validate_origin_list("updateUrls", &pkg.update_urls, MAX_UPDATE_URLS)?;
+    validate_origin_list("network.origins", &pkg.manifest.network.origins, MAX_ORIGINS, true)?;
+    validate_origin_list("network.mediaOrigins", &pkg.manifest.network.media_origins, MAX_ORIGINS, true)?;
+    validate_origin_list("network.publishOrigins", &pkg.manifest.network.publish_origins, MAX_PUBLISH_ORIGINS, false)?;
+    validate_origin_list("updateUrls", &pkg.update_urls, MAX_UPDATE_URLS, false)?;
     if let Some(dec) = pkg.manifest.media.as_ref().and_then(|m| m.image_decrypt.as_ref()) {
         parse_image_decrypt_bytes(dec)?;
     }
+    if let Some(unwrap) = pkg.manifest.media.as_ref().and_then(|m| m.hls_unwrap.as_ref()) {
+        parse_hls_unwrap(unwrap)?;
+    }
     if let Some(cat) = pkg.manifest.catalog.as_ref() {
+        if cat.sorts.len() > 16
+            || cat.sorts.iter().any(|sort| !sort.is_valid())
+            || has_multiple_default_sorts(&cat.sorts)
+        {
+            return Err(crate::i18n_err::fmt1(
+                "error.sourceManifestInvalidField",
+                "catalog.sorts",
+            ));
+        }
         if cat.shortcuts.len() > 8 {
             return Err(crate::i18n_err::fmt2(
                 "error.sourceFieldCountExceeded",
@@ -1031,6 +1571,41 @@ pub fn parse_image_decrypt_bytes(cfg: &ImageDecryptConfig) -> Result<([u8; 16], 
         ));
     }
     Ok((decode_16_bytes(&cfg.key)?, decode_16_bytes(&cfg.iv)?))
+}
+
+pub fn parse_hls_unwrap(cfg: &HlsUnwrapConfig) -> Result<HlsUnwrapSpec, String> {
+    if !cfg.kind.eq_ignore_ascii_case("png-chunk") {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "media.hlsUnwrap.kind",
+        ));
+    }
+    let chunk_bytes = cfg.chunk.as_bytes();
+    if chunk_bytes.len() != 4
+        || !chunk_bytes[0].is_ascii_lowercase()
+        || !chunk_bytes.iter().all(u8::is_ascii_alphabetic)
+    {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "media.hlsUnwrap.chunk",
+        ));
+    }
+    let chunk: [u8; 4] = chunk_bytes
+        .try_into()
+        .map_err(|_| crate::i18n_err::fmt1("error.sourceManifestInvalidField", "media.hlsUnwrap.chunk"))?;
+    let encoding = if cfg.encoding.eq_ignore_ascii_case("flag-zlib") {
+        HlsUnwrapEncoding::FlagZlib
+    } else if cfg.encoding.eq_ignore_ascii_case("raw") {
+        HlsUnwrapEncoding::Raw
+    } else if cfg.encoding.eq_ignore_ascii_case("zlib") {
+        HlsUnwrapEncoding::Zlib
+    } else {
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceManifestInvalidField",
+            "media.hlsUnwrap.encoding",
+        ));
+    };
+    Ok(HlsUnwrapSpec { chunk, encoding })
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@ import { Script } from "node:vm";
 
 // 静态开发预检；导入、QuickJS 执行、验签和真实网络仍由 Rust 宿主负责。
 // 字节上限和 v1 字段约束参照 src-tauri/src/source/manifest.rs。
-const MAX_CODE_BYTES = 256 * 1024;
-const MAX_PACKAGE_BYTES = 512 * 1024;
+const MAX_CODE_BYTES = 2 * 1024 * 1024;
+const MAX_PACKAGE_BYTES = 2 * 1024 * 1024;
 const MAX_U32 = 0xffff_ffff;
 
 function fail(field, reason) {
@@ -207,12 +207,55 @@ function validVersion(value) {
     && !value.includes("..") && !/[\\/]/u.test(value);
 }
 
-function urls(value, field, max) {
+const INTERNAL_WEBVIEW_HOSTS = new Set(["tauri.localhost", "hg.localhost", "ipc.localhost"]);
+const RESERVED_LOCAL_SUFFIXES = ["localhost", "local", "internal", "home.arpa"];
+
+function parseWildcardOrigin(raw) {
+  if (/[\p{Cc}\s]/u.test(raw)) return null;
+  if (!/^https:\/\/\*\./i.test(raw)) return null;
+  const rest = raw.slice(10);
+  if (!rest || rest.length > 253 || rest.startsWith(".") || rest.endsWith(".") || /[^\x00-\x7f]/.test(rest)) {
+    return null;
+  }
+  const lower = rest.toLowerCase();
+  const labels = lower.split(".");
+  if (labels.length < 2) return null;
+  for (const label of labels) {
+    if (!label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) {
+      return null;
+    }
+  }
+  if (/^[0-9]+$/.test(labels[labels.length - 1])) return null;
+  try {
+    const parsed = new URL(`https://${lower}`);
+    if (parsed.hostname !== lower || /^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  if (INTERNAL_WEBVIEW_HOSTS.has(lower)) return null;
+  if (RESERVED_LOCAL_SUFFIXES.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`))) {
+    return null;
+  }
+  return lower;
+}
+
+function urls(value, field, max, allowWildcard = false) {
   const entries = list(value, field, max);
   entries.forEach((entry, index) => {
     const path = `${field}[${index}]`;
     const raw = string(entry, path);
     if (/\p{Cc}/u.test(raw)) fail(path, "地址不得包含控制字符");
+    if (allowWildcard && /^https:\/\/\*\./i.test(raw)) {
+      if (!parseWildcardOrigin(raw)) {
+        fail(path, "通配符地址必须为 https://*.<domain>.<tld>（至少两级域名，不含端口、路径或认证信息）");
+      }
+      return;
+    }
+    if (allowWildcard && /^http:\/\/\*\./i.test(raw)) {
+      fail(path, "必须是带主机名且不含认证信息的 HTTPS 地址");
+    }
     let url;
     try {
       url = new URL(raw);
@@ -223,7 +266,12 @@ function urls(value, field, max) {
       fail(path, "必须是带主机名且不含认证信息的 HTTPS 地址");
     }
     const host = url.hostname.replace(/\.+$/u, "").toLowerCase();
-    if (["tauri.localhost", "hg.localhost", "ipc.localhost"].includes(host)) {
+    if (host.includes("*")) {
+      fail(path, allowWildcard
+        ? "通配符地址必须为 https://*.<domain>.<tld>（至少两级域名，不含端口、路径或认证信息）"
+        : "该字段不支持通配符域名");
+    }
+    if (INTERNAL_WEBVIEW_HOSTS.has(host)) {
       fail(path, "不能使用应用内协议主机名");
     }
     // 不做 DNS、IP 路由或重定向探测；这些策略由宿主按当前模式执行。
@@ -321,7 +369,7 @@ export function validateSourcePackage(pkg) {
   } catch {
     fail("package", "必须能够序列化为 JSON");
   }
-  if (Buffer.byteLength(serialized) > MAX_PACKAGE_BYTES) fail("package", "序列化后不能超过 512 KiB");
+  if (Buffer.byteLength(serialized) > MAX_PACKAGE_BYTES) fail("package", "序列化后不能超过 2 MiB");
   if (pkg.schemaVersion !== 1) fail("schemaVersion", "必须是数字 1");
   const manifest = object(pkg.manifest, "manifest");
   if (manifest.schemaVersion !== 1) fail("manifest.schemaVersion", "必须是数字 1");
@@ -344,10 +392,14 @@ export function validateSourcePackage(pkg) {
   }
 
   const network = manifest.network === undefined ? {} : object(manifest.network, "manifest.network");
-  const hasNetwork = ["origins", "mediaOrigins", "publishOrigins"]
-    .map((name) => urls(network[name], `manifest.network.${name}`, 16))
+  const hasNetwork = [
+    ["origins", 64, true],
+    ["mediaOrigins", 64, true],
+    ["publishOrigins", 16, false],
+  ]
+    .map(([name, max, allowWildcard]) => urls(network[name], `manifest.network.${name}`, max, allowWildcard))
     .some(Boolean);
-  urls(pkg.updateUrls, "updateUrls", 8);
+  urls(pkg.updateUrls, "updateUrls", 8, false);
 
   const caps = bools(manifest.capabilities, "manifest.capabilities", ["home", "search", "posts", "account", "lines"]);
   bools(caps.catalog, "manifest.capabilities.catalog", ["categories", "tags", "rankings", "authors"], ["topics"]);
@@ -361,7 +413,7 @@ export function validateSourcePackage(pkg) {
 
   const code = string(pkg.code, "code");
   if (!trim(code)) fail("code", "脚本不能为空");
-  if (Buffer.byteLength(code) > MAX_CODE_BYTES) fail("code", "脚本不能超过 256 KiB");
+  if (Buffer.byteLength(code) > MAX_CODE_BYTES) fail("code", "脚本不能超过 2 MiB");
   if (!absent(manifest.media)) {
     const media = object(manifest.media, "manifest.media");
     if (!absent(media.imageDecrypt)) {
@@ -372,11 +424,26 @@ export function validateSourcePackage(pkg) {
       imageMaterial(decrypt.key, "manifest.media.imageDecrypt.key");
       imageMaterial(decrypt.iv, "manifest.media.imageDecrypt.iv");
     }
+    if (!absent(media.hlsUnwrap)) {
+      const unwrap = object(media.hlsUnwrap, "manifest.media.hlsUnwrap");
+      if (string(unwrap.kind, "manifest.media.hlsUnwrap.kind").toLowerCase() !== "png-chunk") {
+        fail("manifest.media.hlsUnwrap.kind", "必须是 png-chunk");
+      }
+      const chunk = string(unwrap.chunk, "manifest.media.hlsUnwrap.chunk");
+      if (!/^[a-z][A-Za-z]{3}$/u.test(chunk)) {
+        fail("manifest.media.hlsUnwrap.chunk", "必须是 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 名");
+      }
+      const encoding = string(unwrap.encoding, "manifest.media.hlsUnwrap.encoding").toLowerCase();
+      if (!["flag-zlib", "raw", "zlib"].includes(encoding)) {
+        fail("manifest.media.hlsUnwrap.encoding", "必须是 flag-zlib、raw 或 zlib");
+      }
+    }
   }
   if (!absent(manifest.catalog)) {
     const catalog = object(manifest.catalog, "manifest.catalog");
     catalogList(catalog.shortcuts, "manifest.catalog.shortcuts", 8);
     catalogList(catalog.channels, "manifest.catalog.channels", 24, true);
+    sortList(catalog.sorts, "manifest.catalog.sorts");
   }
   if (!absent(manifest.links)) {
     const links = object(manifest.links, "manifest.links");

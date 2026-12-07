@@ -766,6 +766,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   const localPaging = allVideosLoaded || metricSort !== "default" || workStatus !== "all";
   const visibleVideos = localPaging ? sortedVideos.slice(0, metricVisible) : sortedVideos;
   const visiblePosts = currentPosts ? posts : [];
+  const handleOpenPost = useCallback((id: number) => push({ kind: "post", id }), [push]);
 
   const loadAllVideos = async () => {
     if (allVideosLoading.current) return;
@@ -976,6 +977,20 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     rootMargin: "300px",
   });
 
+  const videoInitialLoading = (videoLoading && !videos.length) || (!currentVideos && !videoErr);
+  const postInitialLoading = capabilities.posts && ((postLoading && !posts.length) || (!currentPosts && !postErr));
+  const tagHeaderStatus = capabilities.posts
+    ? (!(currentVideos || currentPosts) && (videoInitialLoading || postInitialLoading)
+      ? tr("common.loading")
+      : !(currentVideos || currentPosts)
+        ? tr("common.loadFailed")
+        : tr("discover.videosPosts", currentVideos ? sortedVideos.length : 0, currentPosts ? posts.length : 0))
+    : (videoInitialLoading
+      ? tr("common.loading")
+      : videoErr && !videos.length
+        ? tr("common.loadFailed")
+        : tr("account.loadedTitles", sortedVideos.length, ""));
+
   return (
     <div className="ios-page absolute inset-0 bg-bg flex flex-col">
       <div className="ios-subpage-header shrink-0" style={{ paddingTop: "var(--sat, 0px)" }}>
@@ -984,10 +999,8 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           <span className="w-9 h-9 rounded-[12px] bg-pc text-on-pc flex items-center justify-center shrink-0"><TagIcon size={18} /></span>
           <div className="flex-1 min-w-0">
             <h1 className="text-[17px] font-bold text-on leading-tight truncate" title={name}>{name}</h1>
-            <div role="status" className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">
-              {capabilities.posts
-                ? tr("discover.videosPosts", currentVideos ? videoTotal : 0, currentPosts ? postTotal : 0)
-                : tr("discover.videos", currentVideos ? videoTotal : 0)}
+            <div role="status" data-tag-loaded-count className="text-[12px] text-mut leading-tight mt-0.5 tabular-nums">
+              {tagHeaderStatus}
             </div>
           </div>
           <Button onClick={togglePin} aria-pressed={tagPinned} aria-label={tagPinned ? tr("discover.unpinThisTag") : tr("discover.pinThisTag")}
@@ -1035,7 +1048,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
               <span className="text-[12px] text-mut tabular-nums">{postTotal}</span>
             </div>
             <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-              {shownPosts.map(post => <MediaCard key={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} subtitle={post.tags?.slice(0, 2).join(" · ")} onOpen={() => push({ kind: "post", id: post.id })} />)}
+              {shownPosts.map(post => <MediaCard key={post.id} itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} subtitle={post.tags?.slice(0, 2).join(" · ")} onOpenId={handleOpenPost} />)}
             </div>}</FilteredContent>
           </section>}
           <div ref={postSentinel} className="h-2" aria-hidden="true" />

@@ -21,6 +21,11 @@
  *   2. 启动阶段系统栏图标色初始化为 `#FFFFFFFF`，匹配 `#071218` 深色启动遮罩，待启动退场后由前端同步真实主题。
  * - `HapticBridgePlugin`（`hghubx.haptic`）：
  *   经 `@kit.SensorServiceKit` 触发系统触觉反馈，并在 `module.json5` 幂等补齐 `ohos.permission.VIBRATE`。
+ * - `MediaBridgePlugin`（`hghubx.media`）：
+ *   经 `@kit.AVSessionKit`、`@kit.BackgroundTasksKit`、`@kit.AbilityKit`、`@kit.ImageKit` 与 `@kit.ArkTS`
+ *   同步播控中心媒体卡片与音频后台长时任务，通过主线程同步事件回传 `media-action` 指令，
+ *   并在 `module.json5` 幂等补齐 `ohos.permission.KEEP_BACKGROUND_RUNNING` 与
+ *   `EntryAbility.backgroundModes: ["audioPlayback"]`。
  * - `module.json5` 原生库压缩：
  *   为 `entry_mobile` / `entry_desktop` 统一幂等开启 `"compressNativeLibs": true`，避免 `.so` 以未压缩
  *   `ZIP_STORED` 形态打入 `.hap` 导致安装包体积翻倍（安装时由系统自动解压，多模块保持一致）。
@@ -168,6 +173,591 @@ export class ShareBridgePlugin extends AsyncPluginBase {
 }
 `;
 
+const SOURCE_BROWSER_SHEET_ETS = `import { ComponentContent, UIContext } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
+import window from '@ohos.window';
+
+export interface SourceBrowserOpenPayload {
+  title: string;
+  url: string;
+  allowedOrigins: string[];
+  backLabel: string;
+  reloadLabel: string;
+  closeLabel: string;
+}
+
+class ParsedHttpsTarget {
+  readonly host: string;
+  readonly port: number;
+
+  constructor(host: string, port: number) {
+    this.host = host;
+    this.port = port;
+  }
+}
+
+function stripTrailingDots(raw: string): string {
+  let end: number = raw.length;
+  while (end > 0 && raw.charAt(end - 1) === '.') {
+    end -= 1;
+  }
+  return raw.slice(0, end);
+}
+
+function parseHttpsTarget(rawUrl: string): ParsedHttpsTarget | null {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed.length < 9 || trimmed.slice(0, 8).toLowerCase() !== 'https://') {
+    return null;
+  }
+  const rest: string = trimmed.slice(8);
+  let authorityEnd: number = rest.length;
+  for (let i: number = 0; i < rest.length; i++) {
+    const ch: string = rest.charAt(i);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const authority: string = rest.slice(0, authorityEnd);
+  if (authority.length === 0 || authority.indexOf('@') >= 0) {
+    return null;
+  }
+  if (authority.indexOf('[') >= 0 || authority.indexOf(']') >= 0) {
+    return null;
+  }
+  let hostPart: string = authority;
+  let portNum: number = 443;
+  const colonIdx: number = authority.indexOf(':');
+  if (colonIdx >= 0) {
+    if (authority.indexOf(':', colonIdx + 1) >= 0) {
+      return null;
+    }
+    hostPart = authority.slice(0, colonIdx);
+    const portStr: string = authority.slice(colonIdx + 1);
+    if (portStr.length === 0 || portStr.length > 5) {
+      return null;
+    }
+    for (let i: number = 0; i < portStr.length; i++) {
+      const code: number = portStr.charCodeAt(i);
+      if (code < 48 || code > 57) {
+        return null;
+      }
+    }
+    portNum = Number(portStr);
+    if (portNum < 1 || portNum > 65535) {
+      return null;
+    }
+  }
+  const cleanHost: string = stripTrailingDots(hostPart.toLowerCase());
+  if (cleanHost.length === 0) {
+    return null;
+  }
+  return new ParsedHttpsTarget(cleanHost, portNum);
+}
+
+function isBlockedBrowserHost(host: string): boolean {
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'local' ||
+    host.endsWith('.local') ||
+    host === 'internal' ||
+    host.endsWith('.internal') ||
+    host === 'home.arpa' ||
+    host.endsWith('.home.arpa')
+  ) {
+    return true;
+  }
+  const parts: string[] = host.split('.');
+  if (parts.length === 4) {
+    let allDigits: boolean = true;
+    const octets: number[] = [0, 0, 0, 0];
+    for (let i: number = 0; i < 4; i++) {
+      const part: string = parts[i];
+      if (part.length === 0 || part.length > 3) {
+        allDigits = false;
+        break;
+      }
+      for (let j: number = 0; j < part.length; j++) {
+        const c: number = part.charCodeAt(j);
+        if (c < 48 || c > 57) {
+          allDigits = false;
+          break;
+        }
+      }
+      if (!allDigits) {
+        break;
+      }
+      const val: number = Number(part);
+      if (val < 0 || val > 255) {
+        return true;
+      }
+      octets[i] = val;
+    }
+    if (allDigits) {
+      if (octets[0] === 198 && (octets[1] === 18 || octets[1] === 19)) {
+        return false;
+      }
+      if (octets[0] === 0 || octets[0] === 10 || octets[0] === 127) {
+        return true;
+      }
+      if (octets[0] === 169 && octets[1] === 254) {
+        return true;
+      }
+      if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) {
+        return true;
+      }
+      if (octets[0] === 192 && octets[1] === 168) {
+        return true;
+      }
+      if (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) {
+        return true;
+      }
+      if (octets[0] >= 224) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function matchesAllowedEntry(target: ParsedHttpsTarget, rawEntry: string): boolean {
+  let trimmed: string = rawEntry.trim();
+  while (trimmed.endsWith('/')) {
+    trimmed = trimmed.slice(0, trimmed.length - 1);
+  }
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const lowerEntry: string = trimmed.toLowerCase();
+  if (lowerEntry.startsWith('https://*.')) {
+    if (target.port !== 443) {
+      return false;
+    }
+    const baseDomain: string = stripTrailingDots(lowerEntry.slice(10));
+    if (baseDomain.length === 0) {
+      return false;
+    }
+    const suffix: string = '.' + baseDomain;
+    if (target.host.length <= suffix.length || !target.host.endsWith(suffix)) {
+      return false;
+    }
+    const sub: string = target.host.slice(0, target.host.length - suffix.length);
+    return sub.length > 0 && !sub.startsWith('.') && !sub.endsWith('.');
+  }
+  const parsedAllowed: ParsedHttpsTarget | null = parseHttpsTarget(trimmed);
+  if (parsedAllowed === null) {
+    return false;
+  }
+  return target.host === parsedAllowed.host && target.port === parsedAllowed.port;
+}
+
+export function isSourceBrowserUrlAllowed(
+  rawUrl: string,
+  allowedOrigins: string[],
+  isMainFrame: boolean,
+): boolean {
+  const trimmed: string = rawUrl.trim();
+  if (trimmed === 'about:blank') {
+    return true;
+  }
+  const parsed: ParsedHttpsTarget | null = parseHttpsTarget(trimmed);
+  if (parsed === null || isBlockedBrowserHost(parsed.host)) {
+    return false;
+  }
+  if (!isMainFrame && parsed.host === 'challenges.cloudflare.com' && parsed.port === 443) {
+    return true;
+  }
+  for (let i: number = 0; i < allowedOrigins.length; i++) {
+    if (matchesAllowedEntry(parsed, allowedOrigins[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+class SourceBrowserDialogParams {
+  readonly title: string;
+  readonly url: string;
+  readonly initialHost: string;
+  readonly allowedOrigins: string[];
+  readonly backLabel: string;
+  readonly reloadLabel: string;
+  readonly closeLabel: string;
+  readonly topInsetPx: number;
+  readonly bottomInsetPx: number;
+  readonly controller: webview.WebviewController;
+  readonly onRequestClose: () => void;
+  fsExit: FullScreenExitHandler | null = null;
+
+  constructor(
+    title: string,
+    url: string,
+    initialHost: string,
+    allowedOrigins: string[],
+    backLabel: string,
+    reloadLabel: string,
+    closeLabel: string,
+    topInsetPx: number,
+    bottomInsetPx: number,
+    controller: webview.WebviewController,
+    onRequestClose: () => void,
+  ) {
+    this.title = title;
+    this.url = url;
+    this.initialHost = initialHost;
+    this.allowedOrigins = allowedOrigins;
+    this.backLabel = backLabel;
+    this.reloadLabel = reloadLabel;
+    this.closeLabel = closeLabel;
+    this.topInsetPx = topInsetPx;
+    this.bottomInsetPx = bottomInsetPx;
+    this.controller = controller;
+    this.onRequestClose = onRequestClose;
+  }
+}
+
+@Component
+struct SourceBrowserModalView {
+  params: SourceBrowserDialogParams = new SourceBrowserDialogParams(
+    '',
+    'about:blank',
+    '',
+    [],
+    'Back',
+    'Reload',
+    'Close',
+    0,
+    0,
+    new webview.WebviewController(),
+    (): void => {},
+  );
+  @State canBack: boolean = false;
+  @State currentHost: string = '';
+  @State progressVal: number = 0;
+  @State showProgress: boolean = false;
+  @State inFullScreen: boolean = false;
+
+  aboutToAppear(): void {
+    this.currentHost = this.params.initialHost;
+  }
+
+  private refreshNavState(): void {
+    try {
+      this.canBack = this.params.controller.accessBackward();
+    } catch (_err) {
+      this.canBack = false;
+    }
+    try {
+      const activeUrl: string = this.params.controller.getUrl();
+      const parsed: ParsedHttpsTarget | null = parseHttpsTarget(activeUrl);
+      if (parsed !== null && parsed.host.length > 0) {
+        this.currentHost = parsed.host;
+      }
+    } catch (_urlErr) {
+      // Ignore transient controller state before first commit.
+    }
+  }
+
+  build(): void {
+    Column() {
+      if (!this.inFullScreen) {
+        Column() {
+          Row() {
+            Text('‹ ' + this.params.backLabel)
+              .fontSize(14)
+              .fontColor('#FFFFFFFF')
+              .opacity(this.canBack ? 1.0 : 0.38)
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .onClick((): void => {
+                try {
+                  if (this.params.controller.accessBackward()) {
+                    this.params.controller.backward();
+                    this.refreshNavState();
+                  }
+                } catch (_err) {
+                  // Safe no-op.
+                }
+              })
+
+            Text(this.params.reloadLabel)
+              .fontSize(14)
+              .fontColor('#FFEBEFF5')
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .onClick((): void => {
+                try {
+                  this.params.controller.refresh();
+                } catch (_err) {
+                  // Safe no-op.
+                }
+              })
+
+            Column({ space: 1 }) {
+              Text(this.params.title)
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFFFF')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(this.currentHost)
+                .fontSize(11)
+                .fontColor('#FFAEB6C4')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Center)
+            .padding({ left: 8, right: 8 })
+
+            Text(this.params.closeLabel)
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFFFF')
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .onClick((): void => {
+                this.params.onRequestClose();
+              })
+          }
+          .width('100%')
+          .height(48)
+          .alignItems(VerticalAlign.Center)
+          .padding({ left: 6, right: 6 })
+
+          if (this.showProgress) {
+            Progress({ value: this.progressVal, total: 100, type: ProgressType.Linear })
+              .width('100%')
+              .height(2)
+              .color('#FF3D8FFA')
+              .backgroundColor('#00000000')
+          } else {
+            Row().width('100%').height(2)
+          }
+        }
+        .width('100%')
+        .backgroundColor('#FF171C24')
+        .padding({ top: px2vp(this.params.topInsetPx) })
+      }
+
+      Web({
+        src: this.params.url,
+        controller: this.params.controller,
+        incognitoMode: true,
+      })
+        .width('100%')
+        .layoutWeight(1)
+        .backgroundColor('#FF12141C')
+        .javaScriptAccess(true)
+        .domStorageAccess(true)
+        .fileAccess(false)
+        .geolocationAccess(false)
+        .multiWindowAccess(false)
+        .mediaPlayGestureAccess(false)
+        .darkMode(WebDarkMode.Auto)
+        .onLoadIntercept((event): boolean => {
+          if (!event || !event.data) {
+            return false;
+          }
+          const targetUrl: string = event.data.getRequestUrl();
+          const mainFrame: boolean = event.data.isMainFrame();
+          return !isSourceBrowserUrlAllowed(targetUrl, this.params.allowedOrigins, mainFrame);
+        })
+        .onPageEnd((): void => {
+          this.refreshNavState();
+        })
+        .onProgressChange((event): void => {
+          if (!event) {
+            return;
+          }
+          this.progressVal = event.newProgress;
+          this.showProgress = event.newProgress < 99;
+        })
+        .onFullScreenEnter((event): void => {
+          this.inFullScreen = true;
+          if (event && event.handler) {
+            this.params.fsExit = event.handler;
+          }
+        })
+        .onFullScreenExit((): void => {
+          this.inFullScreen = false;
+          this.params.fsExit = null;
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#FF12141C')
+    .padding({ bottom: this.inFullScreen ? 0 : px2vp(this.params.bottomInsetPx) })
+  }
+}
+
+@Builder
+function buildSourceBrowserDialog(params: SourceBrowserDialogParams): void {
+  SourceBrowserModalView({ params: params })
+}
+
+class ActiveSourceBrowserSession {
+  readonly uiContext: UIContext;
+  readonly content: ComponentContent<SourceBrowserDialogParams>;
+  readonly params: SourceBrowserDialogParams;
+  closed: boolean = false;
+
+  constructor(
+    uiContext: UIContext,
+    content: ComponentContent<SourceBrowserDialogParams>,
+    params: SourceBrowserDialogParams,
+  ) {
+    this.uiContext = uiContext;
+    this.content = content;
+    this.params = params;
+  }
+}
+
+let activeSession: ActiveSourceBrowserSession | null = null;
+
+export async function closeSourceBrowserModal(): Promise<void> {
+  const session: ActiveSourceBrowserSession | null = activeSession;
+  activeSession = null;
+  if (session === null || session.closed) {
+    return;
+  }
+  session.closed = true;
+  if (session.params.fsExit !== null) {
+    try {
+      session.params.fsExit.exitFullScreen();
+    } catch (_fsErr) {
+      // Ignore fullscreen exit failure during teardown.
+    }
+    session.params.fsExit = null;
+  }
+  try {
+    session.params.controller.loadUrl('about:blank');
+  } catch (_loadErr) {
+    // Ignore controller teardown errors.
+  }
+  try {
+    await session.uiContext.getPromptAction().closeCustomDialog(session.content);
+  } catch (_closeErr) {
+    // Dialog may already be dismissed.
+  }
+  try {
+    session.content.dispose();
+  } catch (_disposeErr) {
+    // Ignore dispose errors.
+  }
+}
+
+export async function openSourceBrowserModal(
+  win: window.Window,
+  payload: SourceBrowserOpenPayload,
+): Promise<boolean> {
+  const parsed: ParsedHttpsTarget | null = parseHttpsTarget(payload.url);
+  if (
+    parsed === null ||
+    payload.allowedOrigins.length === 0 ||
+    !isSourceBrowserUrlAllowed(payload.url, payload.allowedOrigins, true)
+  ) {
+    return false;
+  }
+
+  await closeSourceBrowserModal();
+
+  let topInsetPx: number = 0;
+  let bottomInsetPx: number = 0;
+  try {
+    const sysAvoid: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+    topInsetPx = sysAvoid.topRect.height;
+    bottomInsetPx = sysAvoid.bottomRect.height;
+  } catch (_avoidErr) {
+    // Best-effort system bar inset read.
+  }
+  try {
+    const navAvoid: window.AvoidArea = win.getWindowAvoidArea(
+      window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR,
+    );
+    if (navAvoid.bottomRect.height > bottomInsetPx) {
+      bottomInsetPx = navAvoid.bottomRect.height;
+    }
+  } catch (_navErr) {
+    // Best-effort gesture bar inset read.
+  }
+
+  try {
+    const uiContext: UIContext = win.getUIContext();
+    const controller: webview.WebviewController = new webview.WebviewController();
+    const params: SourceBrowserDialogParams = new SourceBrowserDialogParams(
+      payload.title,
+      payload.url,
+      parsed.host,
+      payload.allowedOrigins,
+      payload.backLabel.length > 0 ? payload.backLabel : 'Back',
+      payload.reloadLabel.length > 0 ? payload.reloadLabel : 'Reload',
+      payload.closeLabel.length > 0 ? payload.closeLabel : 'Close',
+      topInsetPx,
+      bottomInsetPx,
+      controller,
+      (): void => {
+        closeSourceBrowserModal();
+      },
+    );
+    const content: ComponentContent<SourceBrowserDialogParams> =
+      new ComponentContent<SourceBrowserDialogParams>(
+        uiContext,
+        wrapBuilder(buildSourceBrowserDialog),
+        params,
+      );
+    const session: ActiveSourceBrowserSession = new ActiveSourceBrowserSession(
+      uiContext,
+      content,
+      params,
+    );
+    activeSession = session;
+
+    await uiContext.getPromptAction().openCustomDialog(content, {
+      alignment: DialogAlignment.Center,
+      isModal: true,
+      autoCancel: false,
+      maskColor: '#CC000000',
+      onWillDismiss: (dismissAction: DismissDialogAction): void => {
+        if (dismissAction.reason === DismissReason.PRESS_BACK) {
+          if (params.fsExit !== null) {
+            try {
+              params.fsExit.exitFullScreen();
+              params.fsExit = null;
+              return;
+            } catch (_fsErr) {
+              params.fsExit = null;
+            }
+          }
+          try {
+            if (controller.accessBackward()) {
+              controller.backward();
+              return;
+            }
+          } catch (_backErr) {
+            // Fall through to close dialog.
+          }
+        }
+        session.closed = true;
+        if (activeSession === session) {
+          activeSession = null;
+        }
+        dismissAction.dismiss();
+        setTimeout((): void => {
+          try {
+            content.dispose();
+          } catch (_err) {
+            // Ignore dispose race.
+          }
+        }, 120);
+      },
+    });
+    return true;
+  } catch (_openErr) {
+    await closeSourceBrowserModal();
+    return false;
+  }
+}
+`;
+
 const WINDOW_PLUGIN_ETS = `import {
   AsyncPluginBase,
   BridgeCallContext,
@@ -176,10 +766,17 @@ const WINDOW_PLUGIN_ETS = `import {
 } from '@ohos-rs/ability';
 import window from '@ohos.window';
 import { deviceInfo } from '@kit.BasicServicesKit';
+import {
+  closeSourceBrowserModal,
+  openSourceBrowserModal,
+  SourceBrowserOpenPayload,
+} from './SourceBrowserSheet';
 
 const ORIENTATION_REQUEST_TYPE = 'hghubx.window.OrientationRequest';
 const IMMERSIVE_REQUEST_TYPE = 'hghubx.window.ImmersiveRequest';
 const SYSTEM_BAR_THEME_REQUEST_TYPE = 'hghubx.window.SystemBarThemeRequest';
+const SOURCE_BROWSER_OPEN_REQUEST_TYPE = 'hghubx.window.SourceBrowserOpenRequest';
+const SOURCE_BROWSER_CLOSE_REQUEST_TYPE = 'hghubx.window.SourceBrowserCloseRequest';
 const WINDOW_ACK_TYPE = 'hghubx.window.AckResponse';
 
 interface OrientationRequest {
@@ -192,6 +789,10 @@ interface ImmersiveRequest {
 
 interface SystemBarThemeRequest {
   dark: boolean;
+}
+
+interface SourceBrowserCloseRequest {
+  close: boolean;
 }
 
 class WindowAckResponse {
@@ -377,6 +978,41 @@ export class WindowBridgePlugin extends AsyncPluginBase {
       }
     }
 
+    if (action === 'open-source-browser') {
+      if (
+        payload.typeName !== SOURCE_BROWSER_OPEN_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.open-source-browser requires bridge type \${SOURCE_BROWSER_OPEN_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as SourceBrowserOpenPayload;
+      try {
+        const win = await window.getLastWindow(context.abilityContext);
+        const opened: boolean = await openSourceBrowserModal(win, req);
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(opened) };
+      } catch (_err) {
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(false) };
+      }
+    }
+
+    if (action === 'close-source-browser') {
+      if (
+        payload.typeName !== SOURCE_BROWSER_CLOSE_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.window.close-source-browser requires bridge type \${SOURCE_BROWSER_CLOSE_REQUEST_TYPE}\`);
+      }
+      const _req = payload.value as SourceBrowserCloseRequest;
+      try {
+        await closeSourceBrowserModal();
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(true) };
+      } catch (_err) {
+        return { typeName: WINDOW_ACK_TYPE, value: new WindowAckResponse(false) };
+      }
+    }
+
     throw new Error(\`Unsupported hghubx.window action '\${action}'\`);
   }
 }
@@ -501,6 +1137,806 @@ export class HapticBridgePlugin extends AsyncPluginBase {
 }
 `;
 
+const MEDIA_PLUGIN_ETS = `import {
+  AsyncPluginBase,
+  BridgeCallContext,
+  BridgeContextRequirement,
+  BridgePluginContext,
+  BridgePluginHookContext,
+  BridgeTypedValue,
+} from '@ohos-rs/ability';
+import Want from '@ohos.app.ability.Want';
+import common from '@ohos.app.ability.common';
+import { ApplicationStateChangeCallback, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { avSession } from '@kit.AVSessionKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { image } from '@kit.ImageKit';
+import { util } from '@kit.ArkTS';
+
+const MEDIA_SYNC_REQUEST_TYPE = 'hghubx.media.SyncRequest';
+const MEDIA_CLEAR_REQUEST_TYPE = 'hghubx.media.ClearRequest';
+const MEDIA_ACTION_EVENT_TYPE = 'hghubx.media.ActionEvent';
+const MEDIA_ACK_TYPE = 'hghubx.media.AckResponse';
+const MAX_ARTWORK_BASE64_CHARS = 180000;
+const BG_PAUSE_GRACE_MS = 4000;
+const PAUSE_DEACTIVATE_GRACE_MS = 10000;
+
+interface MediaSyncRequest {
+  title: string;
+  artist: string;
+  album: string;
+  playing: boolean;
+  positionMs: number;
+  durationMs: number;
+  playbackRate: number;
+  canPrev: boolean;
+  canNext: boolean;
+  backgroundPlay: boolean;
+  artworkKey: string;
+  artworkBase64?: string;
+}
+
+class MediaAckResponse {
+  readonly ok: boolean;
+
+  constructor(ok: boolean) {
+    this.ok = ok;
+  }
+}
+
+class MediaActionEvent {
+  readonly action: string;
+  readonly positionMs?: number;
+  readonly deltaMs?: number;
+
+  constructor(action: string, positionMs?: number, deltaMs?: number) {
+    this.action = action;
+    if (positionMs !== undefined) {
+      this.positionMs = positionMs;
+    }
+    if (deltaMs !== undefined) {
+      this.deltaMs = deltaMs;
+    }
+  }
+}
+
+function clampNonNegMs(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+  return Math.round(value);
+}
+
+function clampPlaybackRate(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 1.0;
+  }
+  return Math.max(0.0625, Math.min(16.0, value));
+}
+
+export class MediaBridgePlugin extends AsyncPluginBase {
+  readonly id: string = 'hghubx.media';
+  readonly requires: BridgeContextRequirement[] = ['ability'];
+
+  private session: avSession.AVSession | null = null;
+  private sessionActivated: boolean = false;
+  private prevBound: boolean = false;
+  private nextBound: boolean = false;
+  private seekBound: boolean = false;
+  private bgRunning: boolean = false;
+  private bgStarting: boolean = false;
+  private bgStopTimer: number | undefined = undefined;
+  private sessionDeactivateTimer: number | undefined = undefined;
+  private pauseDeactivateGen: number = 0;
+  private inBackground: boolean = false;
+  private appStateCallback: ApplicationStateChangeCallback | null = null;
+  private registeredAppContext: common.ApplicationContext | null = null;
+  private lastAbilityContext: common.UIAbilityContext | null = null;
+  private lastBackgroundPlay: boolean = false;
+  private lastPlaying: boolean = false;
+  private assetSeq: number = 0;
+  private lastMetaDigest: string = '';
+  private cachedArtworkKey: string = '';
+  private cachedPixelMap: image.PixelMap | null = null;
+  private pendingArtworkKey: string = '';
+  private pendingArtworkBase64: string | undefined = undefined;
+  private opToken: number = 0;
+  private disposed: boolean = false;
+  private queue: Promise<void> = Promise.resolve();
+
+  private readonly handlePlay: () => void = (): void => {
+    this.emitAction('play');
+  };
+
+  private readonly handlePause: () => void = (): void => {
+    this.emitAction('pause');
+  };
+
+  private readonly handleStop: () => void = (): void => {
+    this.emitAction('stop');
+  };
+
+  private readonly handleNext: () => void = (): void => {
+    this.emitAction('next');
+  };
+
+  private readonly handlePrev: () => void = (): void => {
+    this.emitAction('prev');
+  };
+
+  private readonly handleSeek: (time: number) => void = (time: number): void => {
+    if (typeof time === 'number' && Number.isFinite(time) && time >= 0) {
+      this.emitAction('seekTo', Math.round(time));
+    }
+  };
+
+  private emitAction(action: string, positionMs?: number, deltaMs?: number): void {
+    if (this.disposed) {
+      return;
+    }
+    try {
+      const pluginContext: BridgePluginContext = this.getContext();
+      if (!pluginContext.isActive()) {
+        return;
+      }
+      const event = new MediaActionEvent(action, positionMs, deltaMs);
+      pluginContext.invokeNativeSync(
+        'media-action',
+        MEDIA_ACTION_EVENT_TYPE,
+        MEDIA_ACK_TYPE,
+        event as ESObject,
+      );
+    } catch (_err) {
+      // Ignore callbacks delivered while the bridge session is inactive or closing.
+    }
+  }
+
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const next: Promise<void> = this.queue.then(
+      async (): Promise<void> => {
+        await task();
+      },
+      async (): Promise<void> => {
+        await task();
+      },
+    );
+    this.queue = next.catch((): void => {
+      // Keep serial queue alive after any unexpected failure.
+    });
+    return next;
+  }
+
+  private clearBgStopTimer(): void {
+    if (this.bgStopTimer !== undefined) {
+      clearTimeout(this.bgStopTimer);
+      this.bgStopTimer = undefined;
+    }
+  }
+
+  private clearSessionDeactivateTimer(): void {
+    this.pauseDeactivateGen += 1;
+    if (this.sessionDeactivateTimer !== undefined) {
+      clearTimeout(this.sessionDeactivateTimer);
+      this.sessionDeactivateTimer = undefined;
+    }
+  }
+
+  private shouldHoldBackgroundTask(): boolean {
+    return (
+      !this.disposed &&
+      this.lastBackgroundPlay &&
+      this.lastPlaying &&
+      (this.inBackground || this.appStateCallback === null)
+    );
+  }
+
+  private ensureAppStateListener(abilityContext: common.UIAbilityContext): void {
+    this.lastAbilityContext = abilityContext;
+    if (this.appStateCallback !== null) {
+      return;
+    }
+    try {
+      const appCtx: common.ApplicationContext = abilityContext.getApplicationContext();
+      const cb: ApplicationStateChangeCallback = {
+        onApplicationForeground: (): void => {
+          this.inBackground = false;
+          this.clearBgStopTimer();
+          const ctx: common.UIAbilityContext | null = this.lastAbilityContext;
+          if (!this.disposed && (this.bgRunning || this.bgStarting) && ctx !== null) {
+            void this.enqueue(async (): Promise<void> => {
+              if (!this.disposed && !this.inBackground) {
+                await this.stopBackgroundTask(ctx);
+              }
+            });
+          }
+        },
+        onApplicationBackground: (): void => {
+          this.inBackground = true;
+          const ctx: common.UIAbilityContext | null = this.lastAbilityContext;
+          if (!this.disposed && this.lastBackgroundPlay && this.lastPlaying && ctx !== null) {
+            void this.enqueue(async (): Promise<void> => {
+              if (!this.disposed && this.inBackground && this.lastBackgroundPlay && this.lastPlaying) {
+                await this.startBackgroundTask(ctx);
+              }
+            });
+          }
+        },
+      };
+      appCtx.on('applicationStateChange', cb);
+      this.appStateCallback = cb;
+      this.registeredAppContext = appCtx;
+    } catch (_err) {
+      // Restricted runtime without applicationStateChange; fall back to direct sync gating.
+      this.appStateCallback = null;
+      this.registeredAppContext = null;
+    }
+  }
+
+  private unregisterAppStateListener(): void {
+    const appCtx: common.ApplicationContext | null = this.registeredAppContext;
+    const cb: ApplicationStateChangeCallback | null = this.appStateCallback;
+    this.registeredAppContext = null;
+    this.appStateCallback = null;
+    if (appCtx !== null && cb !== null) {
+      try {
+        appCtx.off('applicationStateChange', cb);
+      } catch (_err) {
+        // Ignore unregistration failures during teardown.
+      }
+    }
+  }
+
+  private async buildLaunchWantAgent(
+    abilityContext: common.UIAbilityContext,
+  ): Promise<WantAgent | null> {
+    try {
+      const bundleName: string = abilityContext.abilityInfo.bundleName;
+      const abilityName: string = abilityContext.abilityInfo.name;
+      if (bundleName.length === 0 || abilityName.length === 0) {
+        return null;
+      }
+      const launchWant: Want = {
+        bundleName: bundleName,
+        abilityName: abilityName,
+      };
+      const info: wantAgent.WantAgentInfo = {
+        wants: [launchWant],
+        actionType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 0,
+        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
+      };
+      const agent: WantAgent = await wantAgent.getWantAgent(info);
+      return agent;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  private async ensureSession(
+    abilityContext: common.UIAbilityContext,
+  ): Promise<avSession.AVSession | null> {
+    if (this.session !== null) {
+      return this.session;
+    }
+    try {
+      const created: avSession.AVSession = await avSession.createAVSession(
+        abilityContext,
+        'hghubx_media',
+        'video',
+      );
+      this.session = created;
+      this.sessionActivated = false;
+      this.prevBound = false;
+      this.nextBound = false;
+      this.seekBound = false;
+      this.lastMetaDigest = '';
+      try {
+        const agent: WantAgent | null = await this.buildLaunchWantAgent(abilityContext);
+        if (agent !== null && this.session === created) {
+          await created.setLaunchAbility(agent);
+        }
+      } catch (_launchErr) {
+        // Best-effort launch ability binding.
+      }
+      try {
+        created.on('play', this.handlePlay);
+        created.on('pause', this.handlePause);
+        created.on('stop', this.handleStop);
+      } catch (_bindErr) {
+        // Ignore unsupported session command listeners on restricted runtimes.
+      }
+      return created;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  private syncCommandHandlers(
+    session: avSession.AVSession,
+    canPrev: boolean,
+    canNext: boolean,
+    canSeek: boolean,
+  ): void {
+    try {
+      if (canPrev && !this.prevBound) {
+        session.on('playPrevious', this.handlePrev);
+        this.prevBound = true;
+      } else if (!canPrev && this.prevBound) {
+        session.off('playPrevious');
+        this.prevBound = false;
+      }
+    } catch (_prevErr) {
+      // Best-effort previous command toggle.
+    }
+    try {
+      if (canNext && !this.nextBound) {
+        session.on('playNext', this.handleNext);
+        this.nextBound = true;
+      } else if (!canNext && this.nextBound) {
+        session.off('playNext');
+        this.nextBound = false;
+      }
+    } catch (_nextErr) {
+      // Best-effort next command toggle.
+    }
+    try {
+      if (canSeek && !this.seekBound) {
+        session.on('seek', this.handleSeek);
+        this.seekBound = true;
+      } else if (!canSeek && this.seekBound) {
+        session.off('seek');
+        this.seekBound = false;
+      }
+    } catch (_seekErr) {
+      // Best-effort seek command toggle.
+    }
+  }
+
+  private async decodeArtwork(base64: string): Promise<image.PixelMap | null> {
+    if (base64.length === 0 || base64.length > MAX_ARTWORK_BASE64_CHARS) {
+      return null;
+    }
+    let imageSource: image.ImageSource | null = null;
+    try {
+      const helper = new util.Base64Helper();
+      const bytes: Uint8Array = helper.decodeSync(base64);
+      if (bytes.byteLength === 0) {
+        return null;
+      }
+      const copy: Uint8Array = bytes.slice();
+      const buf: ArrayBuffer = copy.buffer as ArrayBuffer;
+      imageSource = image.createImageSource(buf);
+      const opts: image.DecodingOptions = {
+        editable: false,
+      };
+      const pixelMap: image.PixelMap = await imageSource.createPixelMap(opts);
+      return pixelMap;
+    } catch (_err) {
+      return null;
+    } finally {
+      if (imageSource !== null) {
+        try {
+          await imageSource.release();
+        } catch (_relErr) {
+          // Ignore ImageSource release failure.
+        }
+      }
+    }
+  }
+
+  private async releasePixelMap(pm: image.PixelMap | null): Promise<void> {
+    if (pm === null) {
+      return;
+    }
+    try {
+      await pm.release();
+    } catch (_err) {
+      // Ignore PixelMap release failure.
+    }
+  }
+
+  private async startBackgroundTask(abilityContext: common.UIAbilityContext): Promise<void> {
+    this.clearBgStopTimer();
+    if (this.bgRunning || !this.shouldHoldBackgroundTask()) {
+      return;
+    }
+    this.bgStarting = true;
+    try {
+      const agent: WantAgent | null = await this.buildLaunchWantAgent(abilityContext);
+      if (agent === null || !this.shouldHoldBackgroundTask()) {
+        return;
+      }
+      await backgroundTaskManager.startBackgroundRunning(
+        abilityContext,
+        backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK,
+        agent,
+      );
+      this.bgRunning = true;
+      if (!this.shouldHoldBackgroundTask()) {
+        await this.stopBackgroundTask(abilityContext);
+      }
+    } catch (_err) {
+      // HarmonyOS 2in1/PC or restricted environments may reject continuous tasks.
+    } finally {
+      this.bgStarting = false;
+    }
+  }
+
+  private async stopBackgroundTask(abilityContext: common.UIAbilityContext): Promise<void> {
+    this.clearBgStopTimer();
+    if (!this.bgRunning) {
+      return;
+    }
+    this.bgRunning = false;
+    try {
+      await backgroundTaskManager.stopBackgroundRunning(abilityContext);
+    } catch (_err) {
+      // Ignore if continuous task was already stopped by the system.
+    }
+  }
+
+  private scheduleBackgroundStop(abilityContext: common.UIAbilityContext): void {
+    if (this.bgStopTimer !== undefined || !this.bgRunning) {
+      return;
+    }
+    this.bgStopTimer = setTimeout((): void => {
+      this.bgStopTimer = undefined;
+      if (this.disposed || (this.lastBackgroundPlay && this.lastPlaying)) {
+        return;
+      }
+      void this.enqueue(async (): Promise<void> => {
+        if (this.disposed || (this.lastBackgroundPlay && this.lastPlaying)) {
+          return;
+        }
+        await this.stopBackgroundTask(abilityContext);
+      });
+    }, BG_PAUSE_GRACE_MS);
+  }
+
+  private async deactivateSession(): Promise<void> {
+    this.clearSessionDeactivateTimer();
+    const active: avSession.AVSession | null = this.session;
+    if (active === null || !this.sessionActivated) {
+      return;
+    }
+    this.sessionActivated = false;
+    try {
+      await active.deactivate();
+    } catch (_err) {
+      // Ignore deactivation errors if the system already deactivated the session.
+    }
+  }
+
+  private scheduleSessionDeactivate(): void {
+    if (this.sessionDeactivateTimer !== undefined || !this.sessionActivated || this.session === null) {
+      return;
+    }
+    const gen: number = this.pauseDeactivateGen;
+    this.sessionDeactivateTimer = setTimeout((): void => {
+      this.sessionDeactivateTimer = undefined;
+      if (this.disposed || this.lastPlaying || gen !== this.pauseDeactivateGen) {
+        return;
+      }
+      void this.enqueue(async (): Promise<void> => {
+        if (this.disposed || this.lastPlaying || gen !== this.pauseDeactivateGen) {
+          return;
+        }
+        await this.deactivateSession();
+      });
+    }, PAUSE_DEACTIVATE_GRACE_MS);
+  }
+
+  private async destroySession(): Promise<void> {
+    this.clearSessionDeactivateTimer();
+    const active: avSession.AVSession | null = this.session;
+    this.session = null;
+    const wasActivated: boolean = this.sessionActivated;
+    this.sessionActivated = false;
+    this.prevBound = false;
+    this.nextBound = false;
+    this.seekBound = false;
+    this.lastMetaDigest = '';
+    if (active === null) {
+      return;
+    }
+    try {
+      active.off('play');
+    } catch (_err) {}
+    try {
+      active.off('pause');
+    } catch (_err) {}
+    try {
+      active.off('stop');
+    } catch (_err) {}
+    try {
+      active.off('playNext');
+    } catch (_err) {}
+    try {
+      active.off('playPrevious');
+    } catch (_err) {}
+    try {
+      active.off('seek');
+    } catch (_err) {}
+    if (wasActivated) {
+      try {
+        await active.deactivate();
+      } catch (_err) {}
+    }
+    try {
+      await active.destroy();
+    } catch (_err) {}
+  }
+
+  private async teardown(abilityContext: common.UIAbilityContext): Promise<void> {
+    this.lastBackgroundPlay = false;
+    this.lastPlaying = false;
+    await this.stopBackgroundTask(abilityContext);
+    await this.destroySession();
+    const pm: image.PixelMap | null = this.cachedPixelMap;
+    this.cachedPixelMap = null;
+    this.cachedArtworkKey = '';
+    await this.releasePixelMap(pm);
+  }
+
+  private async applySync(
+    req: MediaSyncRequest,
+    token: number,
+    abilityContext: common.UIAbilityContext,
+  ): Promise<boolean> {
+    if (this.disposed || token !== this.opToken) {
+      return true;
+    }
+    this.ensureAppStateListener(abilityContext);
+    const playing: boolean = req.playing === true;
+    const backgroundPlay: boolean = req.backgroundPlay === true;
+    // Do not eagerly create or activate AVSession before playback actually starts.
+    if (this.session === null && !playing) {
+      this.lastBackgroundPlay = backgroundPlay;
+      this.lastPlaying = false;
+      if (backgroundPlay && this.inBackground) {
+        this.scheduleBackgroundStop(abilityContext);
+      } else {
+        await this.stopBackgroundTask(abilityContext);
+      }
+      return true;
+    }
+    const session: avSession.AVSession | null = await this.ensureSession(abilityContext);
+    if (session === null) {
+      return false;
+    }
+    if (this.disposed || token !== this.opToken) {
+      return true;
+    }
+
+    const artKey: string = typeof req.artworkKey === 'string' ? req.artworkKey : '';
+    let previousPixelMap: image.PixelMap | null = null;
+    let artworkChanged: boolean = false;
+
+    if (artKey.length === 0) {
+      if (this.cachedPixelMap !== null || this.cachedArtworkKey.length > 0) {
+        previousPixelMap = this.cachedPixelMap;
+        this.cachedPixelMap = null;
+        this.cachedArtworkKey = '';
+        artworkChanged = true;
+      }
+    } else if (artKey !== this.cachedArtworkKey) {
+      const rawBase64: string | undefined =
+        typeof req.artworkBase64 === 'string' && req.artworkBase64.length > 0
+          ? req.artworkBase64
+          : this.pendingArtworkKey === artKey
+            ? this.pendingArtworkBase64
+            : undefined;
+      if (rawBase64 !== undefined && rawBase64.length > 0) {
+        const decoded: image.PixelMap | null = await this.decodeArtwork(rawBase64);
+        if (this.disposed || token !== this.opToken) {
+          await this.releasePixelMap(decoded);
+          return true;
+        }
+        if (this.pendingArtworkKey === artKey) {
+          this.pendingArtworkBase64 = undefined;
+        }
+        previousPixelMap = this.cachedPixelMap;
+        this.cachedPixelMap = decoded;
+        this.cachedArtworkKey = decoded !== null ? artKey : '';
+        artworkChanged = true;
+      } else if (this.cachedPixelMap !== null || this.cachedArtworkKey.length > 0) {
+        previousPixelMap = this.cachedPixelMap;
+        this.cachedPixelMap = null;
+        this.cachedArtworkKey = '';
+        artworkChanged = true;
+      }
+    }
+
+    const title: string =
+      typeof req.title === 'string' && req.title.length > 0 ? req.title : 'HGhubX';
+    const artist: string = typeof req.artist === 'string' ? req.artist : '';
+    const album: string =
+      typeof req.album === 'string' && req.album.length > 0 ? req.album : 'HGhubX';
+    const durationMs: number = clampNonNegMs(req.durationMs);
+    const metaDigest: string =
+      String(title.length) + ':' + title + '|' +
+      String(artist.length) + ':' + artist + '|' +
+      String(album.length) + ':' + album + '|' +
+      String(durationMs) + '|' + this.cachedArtworkKey;
+
+    if (artworkChanged || metaDigest !== this.lastMetaDigest) {
+      this.assetSeq += 1;
+      const metadata: avSession.AVMetadata = {
+        assetId: 'hg-' + String(this.assetSeq),
+        title: title,
+        artist: artist,
+        album: album,
+      };
+      if (durationMs > 0) {
+        metadata.duration = durationMs;
+      }
+      if (this.cachedPixelMap !== null) {
+        metadata.mediaImage = this.cachedPixelMap;
+      }
+      try {
+        await session.setAVMetadata(metadata);
+        this.lastMetaDigest = metaDigest;
+      } catch (_metaErr) {
+        // Best-effort metadata update.
+      }
+    }
+
+    await this.releasePixelMap(previousPixelMap);
+
+    if (this.disposed || token !== this.opToken) {
+      return true;
+    }
+
+    this.syncCommandHandlers(
+      session,
+      req.canPrev === true,
+      req.canNext === true,
+      durationMs > 0,
+    );
+
+    const rawPosMs: number = clampNonNegMs(req.positionMs);
+    const clampedPosMs: number = durationMs > 0 ? Math.min(durationMs, rawPosMs) : rawPosMs;
+    const position: avSession.PlaybackPosition = {
+      elapsedTime: clampedPosMs,
+      updateTime: Date.now(),
+    };
+    const playbackState: avSession.AVPlaybackState = {
+      state: playing
+        ? avSession.PlaybackState.PLAYBACK_STATE_PLAY
+        : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
+      position: position,
+      speed: clampPlaybackRate(req.playbackRate),
+    };
+    try {
+      await session.setAVPlaybackState(playbackState);
+    } catch (_stateErr) {
+      // Best-effort playback state update.
+    }
+
+    if (playing && !this.sessionActivated && !this.disposed && token === this.opToken) {
+      try {
+        await session.activate();
+        this.sessionActivated = true;
+      } catch (_actErr) {
+        // Best-effort activation.
+      }
+    }
+
+    this.lastBackgroundPlay = backgroundPlay;
+    this.lastPlaying = playing;
+
+    if (playing) {
+      this.clearSessionDeactivateTimer();
+    } else if (this.sessionActivated) {
+      this.scheduleSessionDeactivate();
+    }
+
+    // Only hold a continuous AUDIO_PLAYBACK background task when background continuity
+    // is actually needed (or when applicationStateChange listener is unavailable).
+    const needsBackgroundTask: boolean =
+      backgroundPlay && playing && (this.inBackground || this.appStateCallback === null);
+    if (needsBackgroundTask) {
+      await this.startBackgroundTask(abilityContext);
+    } else if (backgroundPlay && !playing && (this.inBackground || this.appStateCallback === null)) {
+      this.scheduleBackgroundStop(abilityContext);
+    } else {
+      await this.stopBackgroundTask(abilityContext);
+    }
+
+    return true;
+  }
+
+  onClosing(_context: BridgePluginHookContext): void {
+    this.disposed = true;
+    this.opToken += 1;
+    this.clearBgStopTimer();
+    this.clearSessionDeactivateTimer();
+    this.unregisterAppStateListener();
+    this.pendingArtworkKey = '';
+    this.pendingArtworkBase64 = undefined;
+  }
+
+  async onDispose(context: BridgePluginHookContext): Promise<void> {
+    this.disposed = true;
+    this.opToken += 1;
+    this.clearBgStopTimer();
+    this.clearSessionDeactivateTimer();
+    this.unregisterAppStateListener();
+    this.pendingArtworkKey = '';
+    this.pendingArtworkBase64 = undefined;
+    await this.enqueue(async (): Promise<void> => {
+      await this.teardown(context.abilityContext);
+    });
+  }
+
+  async invokeAsync(
+    action: string,
+    payload: BridgeTypedValue,
+    context: BridgeCallContext,
+  ): Promise<BridgeTypedValue> {
+    if (!context.isActive() || this.disposed) {
+      return { typeName: MEDIA_ACK_TYPE, value: new MediaAckResponse(false) };
+    }
+
+    if (action === 'sync') {
+      if (
+        payload.typeName !== MEDIA_SYNC_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.media.sync requires bridge type \${MEDIA_SYNC_REQUEST_TYPE}\`);
+      }
+      const req = payload.value as MediaSyncRequest;
+      if (req.playing === true) {
+        this.clearSessionDeactivateTimer();
+      }
+      const artKey: string = typeof req.artworkKey === 'string' ? req.artworkKey : '';
+      if (
+        artKey.length > 0 &&
+        typeof req.artworkBase64 === 'string' &&
+        req.artworkBase64.length > 0
+      ) {
+        this.pendingArtworkKey = artKey;
+        this.pendingArtworkBase64 = req.artworkBase64;
+      } else if (artKey !== this.pendingArtworkKey) {
+        this.pendingArtworkKey = '';
+        this.pendingArtworkBase64 = undefined;
+      }
+      const token: number = ++this.opToken;
+      let ok: boolean = true;
+      await this.enqueue(async (): Promise<void> => {
+        if (this.disposed || token !== this.opToken || !context.isActive()) {
+          return;
+        }
+        ok = await this.applySync(req, token, context.abilityContext);
+      });
+      return { typeName: MEDIA_ACK_TYPE, value: new MediaAckResponse(ok) };
+    }
+
+    if (action === 'clear') {
+      if (
+        payload.typeName !== MEDIA_CLEAR_REQUEST_TYPE ||
+        payload.value === null ||
+        typeof payload.value !== 'object'
+      ) {
+        throw new Error(\`hghubx.media.clear requires bridge type \${MEDIA_CLEAR_REQUEST_TYPE}\`);
+      }
+      this.opToken += 1;
+      this.clearBgStopTimer();
+      this.clearSessionDeactivateTimer();
+      this.pendingArtworkKey = '';
+      this.pendingArtworkBase64 = undefined;
+      await this.enqueue(async (): Promise<void> => {
+        await this.teardown(context.abilityContext);
+      });
+      return { typeName: MEDIA_ACK_TYPE, value: new MediaAckResponse(true) };
+    }
+
+    throw new Error(\`Unsupported hghubx.media action '\${action}'\`);
+  }
+}
+`;
+
 const BRIDGE_PLUGINS = [
   {
     className: "ShareBridgePlugin",
@@ -519,6 +1955,12 @@ const BRIDGE_PLUGINS = [
     fileName: "HapticBridgePlugin.ets",
     fileStem: "HapticBridgePlugin",
     source: HAPTIC_PLUGIN_ETS,
+  },
+  {
+    className: "MediaBridgePlugin",
+    fileName: "MediaBridgePlugin.ets",
+    fileStem: "MediaBridgePlugin",
+    source: MEDIA_PLUGIN_ETS,
   },
 ];
 
@@ -598,17 +2040,95 @@ ${onCreateSuper}`,
   return changed;
 }
 
-function ensureVibratePermission(moduleJson5Path) {
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findJson5BlockEnd(raw, openIndex, openChar, closeChar) {
+  let depth = 0;
+  let i = openIndex;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < raw.length) {
+        if (raw[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (raw[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function skipJson5Trivia(raw, startIndex) {
+  let i = startIndex;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function ensurePermission(moduleJson5Path, permissionName) {
   if (!fs.existsSync(moduleJson5Path)) return false;
   const raw = fs.readFileSync(moduleJson5Path, "utf8");
-  if (/["']ohos\.permission\.VIBRATE["']/.test(raw)) return false;
-  const match = /"requestPermissions"\s*:\s*\[/.exec(raw);
+  const existingRe = new RegExp(`["']${escapeRegExp(permissionName)}["']`);
+  if (existingRe.test(raw)) return false;
+  const match = /(?:["']requestPermissions["']|\brequestPermissions)\s*:\s*\[/.exec(raw);
   if (match) {
     const insertAt = match.index + match[0].length;
     const after = raw.slice(insertAt);
     const trimmedAfter = after.replace(/^(?:\s|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)*/, "");
     const trailingComma = trimmedAfter.startsWith("]") ? "" : ",";
-    const entry = `\n      {\n        "name": "ohos.permission.VIBRATE"\n      }${trailingComma}`;
+    const entry = `\n      {\n        "name": "${permissionName}"\n      }${trailingComma}`;
     fs.writeFileSync(moduleJson5Path, raw.slice(0, insertAt) + entry + after);
     return true;
   }
@@ -617,9 +2137,76 @@ function ensureVibratePermission(moduleJson5Path) {
     throw new Error(`[patch-ohos-project] ${moduleJson5Path} 缺少预期的 module 对象`);
   }
   const insertAt = moduleMatch.index + moduleMatch[0].length;
-  const block = `\n    "requestPermissions": [\n      {\n        "name": "ohos.permission.VIBRATE"\n      }\n    ],`;
+  const block = `\n    "requestPermissions": [\n      {\n        "name": "${permissionName}"\n      }\n    ],`;
   fs.writeFileSync(moduleJson5Path, raw.slice(0, insertAt) + block + raw.slice(insertAt));
   return true;
+}
+
+function ensureAbilityBackgroundMode(moduleJson5Path, abilityName, mode) {
+  if (!fs.existsSync(moduleJson5Path)) return false;
+  const raw = fs.readFileSync(moduleJson5Path, "utf8");
+  const abilitiesMatch = /(?:["']abilities["']|\babilities)\s*:\s*\[/.exec(raw);
+  if (!abilitiesMatch) {
+    throw new Error(`[patch-ohos-project] ${moduleJson5Path} 缺少预期的 abilities 数组`);
+  }
+  const arrayOpen = abilitiesMatch.index + abilitiesMatch[0].length - 1;
+  const arrayClose = findJson5BlockEnd(raw, arrayOpen, "[", "]");
+  if (arrayClose < 0) {
+    throw new Error(`[patch-ohos-project] ${moduleJson5Path} 的 abilities 数组括号不匹配`);
+  }
+
+  const nameRe = new RegExp(`(?:["']name["']|\\bname)\\s*:\\s*["']${escapeRegExp(abilityName)}["']`);
+  const modeRe = new RegExp(`["']${escapeRegExp(mode)}["']`);
+
+  let cursor = arrayOpen + 1;
+  while (cursor < arrayClose) {
+    cursor = skipJson5Trivia(raw, cursor);
+    if (cursor >= arrayClose) break;
+    if (raw[cursor] === ",") {
+      cursor += 1;
+      continue;
+    }
+    if (raw[cursor] !== "{") {
+      cursor += 1;
+      continue;
+    }
+    const objEnd = findJson5BlockEnd(raw, cursor, "{", "}");
+    if (objEnd < 0 || objEnd > arrayClose) {
+      throw new Error(`[patch-ohos-project] ${moduleJson5Path} 的 ability 对象括号不匹配`);
+    }
+    const objSlice = raw.slice(cursor, objEnd + 1);
+    if (nameRe.test(objSlice)) {
+      const bgMatch = /(?:["']backgroundModes["']|\bbackgroundModes)\s*:\s*\[/.exec(objSlice);
+      if (bgMatch) {
+        const bgOpen = cursor + bgMatch.index + bgMatch[0].length - 1;
+        const bgClose = findJson5BlockEnd(raw, bgOpen, "[", "]");
+        if (bgClose < 0 || bgClose > objEnd) {
+          throw new Error(`[patch-ohos-project] ${moduleJson5Path} 的 backgroundModes 数组括号不匹配`);
+        }
+        const bgSlice = raw.slice(bgOpen, bgClose + 1);
+        if (modeRe.test(bgSlice)) {
+          return false;
+        }
+        const insertAt = bgOpen + 1;
+        const after = raw.slice(insertAt);
+        const trimmedAfter = after.replace(/^(?:\s|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)*/, "");
+        const trailingComma = trimmedAfter.startsWith("]") ? "" : ",";
+        const entry = `\n          "${mode}"${trailingComma}`;
+        fs.writeFileSync(moduleJson5Path, raw.slice(0, insertAt) + entry + after);
+        return true;
+      }
+      const insertAt = cursor + 1;
+      const after = raw.slice(insertAt);
+      const trimmedAfter = after.replace(/^(?:\s|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)*/, "");
+      const trailingComma = trimmedAfter.startsWith("}") ? "" : ",";
+      const block = `\n        "backgroundModes": [\n          "${mode}"\n        ]${trailingComma}`;
+      fs.writeFileSync(moduleJson5Path, raw.slice(0, insertAt) + block + after);
+      return true;
+    }
+    cursor = objEnd + 1;
+  }
+
+  throw new Error(`[patch-ohos-project] ${moduleJson5Path} 中未找到 ${abilityName} 定义`);
 }
 
 function ensureCompressNativeLibs(moduleJson5Path) {
@@ -647,7 +2234,9 @@ function ensureCompressNativeLibs(moduleJson5Path) {
 
 let patchedCount = 0;
 let themePatchCount = 0;
-let permissionCount = 0;
+let vibratePermCount = 0;
+let bgPermCount = 0;
+let bgModeCount = 0;
 let compressCount = 0;
 for (const entryDir of ["entry_mobile", "entry_desktop"]) {
   const mainDir = path.join(ohosRoot, entryDir, "src", "main");
@@ -659,13 +2248,20 @@ for (const entryDir of ["entry_mobile", "entry_desktop"]) {
     fs.writeFileSync(path.join(abilityDir, plugin.fileName), plugin.source);
     registerPluginInEntryAbility(entryAbilityPath, plugin.className, plugin.fileStem);
   }
+  fs.writeFileSync(path.join(abilityDir, "SourceBrowserSheet.ets"), SOURCE_BROWSER_SHEET_ETS);
   if (patchEntryAbilityTheme(entryAbilityPath)) {
     themePatchCount += 1;
   }
 
   const moduleJson5Path = path.join(mainDir, "module.json5");
-  if (ensureVibratePermission(moduleJson5Path)) {
-    permissionCount += 1;
+  if (ensurePermission(moduleJson5Path, "ohos.permission.VIBRATE")) {
+    vibratePermCount += 1;
+  }
+  if (ensurePermission(moduleJson5Path, "ohos.permission.KEEP_BACKGROUND_RUNNING")) {
+    bgPermCount += 1;
+  }
+  if (ensureAbilityBackgroundMode(moduleJson5Path, "EntryAbility", "audioPlayback")) {
+    bgModeCount += 1;
   }
   if (ensureCompressNativeLibs(moduleJson5Path)) {
     compressCount += 1;
@@ -677,5 +2273,5 @@ if (patchedCount === 0) {
   throw new Error("[patch-ohos-project] 未找到任何 EntryAbility.ets，无法注入鸿蒙桥接插件");
 }
 console.log(
-  `[patch-ohos-project] 已向 ${patchedCount} 个 HarmonyOS entry 注入 ShareBridgePlugin / WindowBridgePlugin / HapticBridgePlugin（系统主题初始化 ${themePatchCount} 处，新增 VIBRATE 权限 ${permissionCount} 处，开启 compressNativeLibs ${compressCount} 处）`,
+  `[patch-ohos-project] 已向 ${patchedCount} 个 HarmonyOS entry 注入 ShareBridgePlugin / WindowBridgePlugin / HapticBridgePlugin / MediaBridgePlugin（系统主题初始化 ${themePatchCount} 处，新增 VIBRATE 权限 ${vibratePermCount} 处，新增 KEEP_BACKGROUND_RUNNING 权限 ${bgPermCount} 处，新增 audioPlayback 后台模式 ${bgModeCount} 处，开启 compressNativeLibs ${compressCount} 处）`,
 );

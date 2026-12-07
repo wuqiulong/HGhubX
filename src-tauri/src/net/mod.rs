@@ -68,16 +68,16 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 #[allow(unused_imports)]
 pub use client::{refresh_client, refresh_client_if_transport_changed, UA};
 pub(crate) use client::{
-    build_client, client_for_dns, get_with_dns, mark_public_dns, prefers_public_dns, proxy_active,
-    request_scope, ProxyRoute, RequestScope,
+    build_client, client_for_dns, get_with_dns, get_with_dns_headers, mark_public_dns,
+    prefers_public_dns, proxy_active, request_scope, ProxyRoute, RequestScope,
 };
 pub use crate::net_diag::{diagnose, proxy_state, test_proxy};
 pub use edge::{fetch_bytes, fetch_bytes_with_url};
 #[cfg(test)]
 pub(crate) use edge::edge_redirect_target;
 pub use line::{
-    base, bind_base, is_custom_line, normalize_base, set_base, set_custom_base,
-    sync_base_for_source, trusted_auth_origin,
+    base, bind_base, is_custom_line, normalize_base, persisted_line_binding, set_base,
+    set_custom_base, sync_base_for_source, trusted_auth_origin,
 };
 pub(crate) use proxy_env::{env_proxy_set, gnome_proxy, proxy_override, system_proxy_enabled};
 #[allow(unused_imports)]

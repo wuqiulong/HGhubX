@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useState, type
 import { Button, SegmentedControl } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import type { Episode, Post, VideoCard } from "../../shared/api/types";
-import { useStore, type PageInput, type Toast } from "../../shared/model/store";
+import { usePreferences, useSourceState, type PageInput, type Toast } from "../../shared/model/store";
 import { openLinePicker } from "../../shared/model/quickOverlays";
 import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
 import { Sheet } from "../../shared/ui/ui";
@@ -130,7 +130,8 @@ export function FeedPlayerShellChrome({
   pickEp, desktopNext, onNext, lockControls, landscapeVideo = false, enterFs, toggleFull, exitFs,
   onFollow, openTag, openTagMenu, closePanels, pushPage, toast, topTools,
 }: Omit<Props, "clean">) {
-  const { capabilities, lineEpoch, hiddenPlaybackButtons, activeSource } = useStore();
+  const { capabilities, lineEpoch, activeSource } = useSourceState();
+  const { hiddenPlaybackButtons } = usePreferences();
   const [handoffPayload, setHandoffPayload] = useState<LanHandoffPayload | null>(null);
   const canHandoff = Boolean(activeSource?.id && !isDemoOfflineSource(activeSource) && curId > 0);
   const openHandoff = useCallback(() => {
@@ -354,20 +355,22 @@ export function FeedPlayerShellChrome({
                 boxShadow: scrubbing ? "0 2px 12px rgba(0,0,0,.5)" : "none",
                 transition: "height .16s cubic-bezier(.2,0,0,1), background-color .16s ease, box-shadow .16s ease",
               }}>
-              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} className="h-full rounded-full bg-white"
+              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} className="h-full rounded-full"
                 style={{
-                  boxShadow: scrubbing ? "0 0 12px rgba(255,255,255,.55)" : "none",
-                  transition: scrubbing ? "none" : "transform .25s linear",
+                  background: "var(--dyn-video-accent, #fff)",
+                  boxShadow: scrubbing ? "0 0 12px var(--dyn-video-accent-glow, rgba(255,255,255,.55))" : "none",
+                  transition: scrubbing ? "none" : "transform .25s linear, background-color .16s ease",
                 }} />
             </div>
             <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} position
-              className="absolute top-1/2 rounded-full bg-white pointer-events-none"
+              className="absolute top-1/2 rounded-full pointer-events-none"
               style={{
                 width: scrubbing ? 15 : 9,
                 height: scrubbing ? 15 : 9,
+                background: "var(--dyn-video-accent, #fff)",
                 transform: "translate(-50%, -50%)",
-                boxShadow: scrubbing ? "0 0 0 4px rgba(255,255,255,.26), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
-                transition: "width .14s ease, height .14s ease, box-shadow .14s ease",
+                boxShadow: scrubbing ? "0 0 0 4px var(--dyn-video-accent-ring, rgba(255,255,255,.26)), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
+                transition: "width .14s ease, height .14s ease, box-shadow .14s ease, background-color .16s ease",
               }} />
             {scrubbing && <ScrubTimePill previewStore={scrubPreview} fallbackPct={legacyPct} duration={duration} />}
           </div>
@@ -661,7 +664,7 @@ export function FeedMobileTopTools({
   searchLabel?: string;
   onSearch?: () => void;
 }) {
-  const { hiddenPlaybackButtons } = useStore();
+  const { hiddenPlaybackButtons } = usePreferences();
   if (isDesktop || controlsLocked || !active || (fs && idle) || (!fs && clean)) return null;
   const isHidden = (button: PlaybackButton) => !isPlaybackButtonAlwaysVisible(button)
     && hiddenPlaybackButtons.includes(button);
