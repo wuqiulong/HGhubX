@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, isMobile } from "../shared/api/api";
 import { useSourceState, useToast } from "../shared/model/store";
 import { DEMO_OFFLINE_SOURCE_ID, isDemoOfflineSource } from "../shared/lib/demoSource";
+import { notifySourceChanged } from "../shared/lib/sourceEvents";
 import { Button } from "../shared/ui/ios/controls";
 import { tr } from "../shared/i18n";
 
@@ -16,9 +17,8 @@ export default function DemoSourceBanner() {
     if (busy) return;
     setBusy(true);
     try {
-      await api.sourceRemove(DEMO_OFFLINE_SOURCE_ID);
-      window.dispatchEvent(new CustomEvent("hg:line-changed"));
-      window.dispatchEvent(new CustomEvent("hg:source-changed"));
+      const next = await api.sourceRemove(DEMO_OFFLINE_SOURCE_ID);
+      notifySourceChanged(next);
       toast(tr("source.demoSourceRemoved"), "ok");
     } catch (e) {
       toast(e instanceof Error ? e.message : tr("common.failed"), "info");
@@ -40,9 +40,10 @@ export default function DemoSourceBanner() {
     >
       <span className="text-dim truncate">{tr("source.offlineDemo")}</span>
       <Button
+        variant={isMobile ? "secondary" : undefined}
         disabled={busy}
         onClick={() => void removeDemo()}
-        className={`shrink-0 ${isMobile ? "min-h-11 px-3.5 rounded-(--r-ctl) text-[12px]" : "h-7 min-h-0 px-2.5 rounded-(--r-sm) text-[11px]"} bg-s3 font-medium text-on pressable disabled:opacity-50`}
+        className={isMobile ? "shrink-0 min-h-11 px-3.5 rounded-(--r-ctl) text-[12px] font-medium pressable disabled:opacity-50" : "shrink-0 h-7 min-h-0 px-2.5 rounded-(--r-sm) text-[11px] bg-s3 font-medium text-on pressable disabled:opacity-50"}
       >
         {tr("source.removeDemo")}
       </Button>

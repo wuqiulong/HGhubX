@@ -35,8 +35,8 @@ body:
     id: version
     attributes:
       label: HGhubX 版本号 / App Version
-      description: 可在「设置」页面底部查看，例如 v3.6.1 或 tv-v3.6.0。 / Found at the bottom of Settings (e.g., v3.6.1 or tv-v3.6.0).
-      placeholder: 例如 / e.g. v3.6.1
+      description: 可在「设置」页面底部查看，例如 v3.6.2 或 tv-v3.6.1。 / Found at the bottom of Settings (e.g., v3.6.2 or tv-v3.6.1).
+      placeholder: 例如 / e.g. v3.6.2
     validations:
       required: true
 

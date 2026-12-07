@@ -16,6 +16,7 @@ import type {
 } from "../shared/lan/types";
 import { useLanInterconnect } from "../shared/lan/useLanInterconnect";
 import { isDemoOfflineSource } from "../shared/lib/demoSource";
+import { notifySourceChanged } from "../shared/lib/sourceEvents";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import { autoLineEnabled } from "../shared/network/autoLine";
 import QrCode from "../shared/ui/QrCode";
@@ -202,9 +203,7 @@ export default function TvLanInterconnect({
       peerName: res.tvName,
     });
     await tvRef.current.reload();
-    window.dispatchEvent(new Event("hg:line-changed"));
-    window.dispatchEvent(new Event("hg:source-changed"));
-    tvRef.current.refreshSourceState();
+    notifySourceChanged();
     const full = res.tvName ? `${trDynamic(res.tvName)} · ${summary}` : summary;
     tvRef.current.notifySyncNotice(full);
     onMessageRef.current?.(full);
@@ -224,9 +223,7 @@ export default function TvLanInterconnect({
       return summary;
     },
     onSourcesChanged: ({ importedCount, fromName } = { importedCount: 0 }) => {
-      window.dispatchEvent(new Event("hg:line-changed"));
-      window.dispatchEvent(new Event("hg:source-changed"));
-      tvRef.current.refreshSourceState();
+      notifySourceChanged();
       onImportedRef.current?.();
       if (importedCount > 0) {
         const summary = tr("lan.sourcesImported", importedCount);
@@ -267,9 +264,7 @@ export default function TvLanInterconnect({
       const key = `${s.id}@${s.version}:${s.installedAt}`;
       if (lastLegacyPushKeyRef.current === key) return;
       lastLegacyPushKeyRef.current = key;
-      window.dispatchEvent(new Event("hg:line-changed"));
-      window.dispatchEvent(new Event("hg:source-changed"));
-      tvRef.current.refreshSourceState();
+      notifySourceChanged();
       const msg = tr("common.importedV", s.name, s.version);
       setLegacyNotice(msg);
       tvRef.current.notifySyncNotice(msg);
@@ -766,15 +761,37 @@ export default function TvLanInterconnect({
           <strong className="tv-lan-code" aria-live="polite">
             {pairCode ? formatCodeDigits(pairCode) : "– – – –"}
           </strong>
-          {localAddress && <span className="tv-lan-addr">{localAddress}</span>}
+          {localAddress ? (
+            <span className="tv-lan-addr">{localAddress}</span>
+          ) : lan.sessionInfo?.port ? (
+            <span className="tv-lan-addr">{tr("lan.portOnlyLabel", lan.sessionInfo.port)}</span>
+          ) : null}
           {qrUrl ? (
-            <span className="tv-lan-qr">
-              <QrCode value={qrUrl} size={160} quietZone={2} ariaLabel={tr("lan.myQrCode")} />
-            </span>
+            <>
+              <span className="tv-lan-qr">
+                <QrCode value={qrUrl} size={160} quietZone={2} ariaLabel={tr("lan.myQrCode")} />
+              </span>
+              <p className="tv-lan-browser-hint">{tr("lan.browserPushHint")}</p>
+            </>
+          ) : !lan.sessionInfo ? (
+            <>
+              <span className="tv-lan-qr is-pending" role="status">{tr("common.loadingPending")}</span>
+              <p className="tv-lan-browser-hint">{tr("lan.browserPushHint")}</p>
+            </>
           ) : (
-            <span className="tv-lan-qr is-pending" role="status">{tr("common.loadingPending")}</span>
+            <>
+              <p className="tv-lan-browser-hint is-missing-ip" role="status">{tr("lan.noLanIpHint")}</p>
+              <button
+                type="button"
+                className="tv-lan-retry-btn"
+                data-tv-focus="lan-qr-refresh"
+                disabled={refreshing || lan.busy}
+                onClick={() => void handleRefresh()}
+              >
+                {tr("lan.refresh")}
+              </button>
+            </>
           )}
-          <p className="tv-lan-browser-hint">{tr("lan.browserPushHint")}</p>
           <button
             type="button"
             className="tv-lan-manual-btn"

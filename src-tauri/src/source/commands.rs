@@ -703,6 +703,7 @@ pub async fn source_import_subscription(
 }
 
 fn sync_active_source_side_effects() {
+    super::runtime::cancel_active_source_calls();
     crate::media::clear_caches();
     let origin = active_default_origin();
     crate::net::sync_base_for_source(&origin, false);
@@ -718,6 +719,7 @@ pub async fn source_activate(
         .await
         .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
+    super::browser_fetch::clear_all(Some(&app));
     sync_active_source_side_effects();
     Ok(snap)
 }
@@ -739,6 +741,7 @@ pub async fn source_remove(app: tauri::AppHandle, id: String) -> Result<SourceSt
     let session = app
         .try_state::<Arc<crate::session::SessionStore>>()
         .map(|s| Arc::clone(&*s));
+    let removed_id = id.clone();
     let (snap, removed) = tokio::task::spawn_blocking(move || -> Result<(SourceStateSnapshot, bool), String> {
         let snap = store.remove(&id)?;
         let removed = !snap.sources.iter().any(|s| s.id == id);
@@ -753,6 +756,7 @@ pub async fn source_remove(app: tauri::AppHandle, id: String) -> Result<SourceSt
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     if removed {
         super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
+        super::browser_fetch::clear_for_source(Some(&app), &removed_id);
     }
     sync_active_source_side_effects();
     Ok(snap)
@@ -768,6 +772,7 @@ pub async fn source_remove_many(
     let session = app
         .try_state::<Arc<crate::session::SessionStore>>()
         .map(|s| Arc::clone(&*s));
+    let removed_ids = ids.clone();
     let snap = tokio::task::spawn_blocking(move || -> Result<SourceStateSnapshot, String> {
         let mut before_ids: HashSet<String> = store
             .snapshot()
@@ -789,6 +794,9 @@ pub async fn source_remove_many(
     .await
     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
     super::browser::close_for_removed_or_switched(&app, snap.active_source_id.as_deref());
+    for removed_id in &removed_ids {
+        super::browser_fetch::clear_for_source(Some(&app), removed_id);
+    }
     sync_active_source_side_effects();
     Ok(snap)
 }
@@ -913,6 +921,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                     .await
                     .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
                 if summary.active {
+                    super::runtime::cancel_active_source_calls();
                     crate::media::clear_caches();
                     if origins_changed || crate::net::base().is_empty() {
                         crate::net::sync_base_for_source(&active_default_origin(), false);
@@ -1099,17 +1108,20 @@ pub(crate) fn accepts_persisted_line(
         .filter(|o| !super::manifest::is_wildcard_origin(o))
         .map(normalize)
         .collect();
-    let inactive_origins: Vec<String> = snap
-        .sources
-        .iter()
-        .filter(|s| s.id != active.id)
-        .flat_map(|s| {
-            s.origins
-                .iter()
-                .filter(|o| !super::manifest::is_wildcard_origin(o))
-                .map(normalize)
-        })
-        .collect();
+    let inactive_origins: Vec<String> = if boot && saved_source_id.is_none() {
+        snap.sources
+            .iter()
+            .filter(|s| s.id != active.id)
+            .flat_map(|s| {
+                s.origins
+                    .iter()
+                    .filter(|o| !super::manifest::is_wildcard_origin(o))
+                    .map(normalize)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     persisted_line_matches_source(&PersistedLineMatch {
         base,
         custom,
@@ -1141,11 +1153,22 @@ pub(crate) async fn invoke_active(
     auth_token: Option<String>,
     base_override: Option<String>,
 ) -> Result<Value, String> {
+    let active_epoch = super::runtime::active_source_epoch();
     let store = store_arc();
     let pkg = store
         .active_package()
         .ok_or_else(|| crate::i18n_err::key("error.sourceNotImportedYet"))?;
-    super::runtime::invoke_source_with_ctx(store, pkg, method, input, auth_token, base_override, None).await
+    super::runtime::invoke_active_source_with_ctx(
+        store,
+        pkg,
+        method,
+        input,
+        auth_token,
+        base_override,
+        None,
+        active_epoch,
+    )
+    .await
 }
 
 pub(crate) async fn invoke_active_with_fallback(
@@ -1157,6 +1180,7 @@ pub(crate) async fn invoke_active_with_fallback(
     base_override: Option<String>,
     timeout_secs: Option<u64>,
 ) -> Result<Value, String> {
+    let active_epoch = super::runtime::active_source_epoch();
     let store = store_arc();
     let pkg = store
         .active_package()
@@ -1171,6 +1195,7 @@ pub(crate) async fn invoke_active_with_fallback(
         auth_token,
         base_override,
         timeout_secs,
+        Some(active_epoch),
     )
     .await
 }
