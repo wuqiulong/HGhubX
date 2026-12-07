@@ -1,7 +1,9 @@
 //! Sandboxed video-source plugin runtime, Ed25519 verification, share-code codec, and atomic store.
 
+pub(crate) mod auth;
 pub(crate) mod commands;
-pub(crate) mod lan_push;
+pub(crate) mod file_import;
+pub(crate) mod lan;
 pub(crate) mod manifest;
 pub(crate) mod peer_store;
 pub(crate) mod runtime;
@@ -29,15 +31,18 @@ pub(crate) fn peer_store_arc() -> Arc<PeerStore> {
 pub fn bind(app_data_dir: &Path) {
     STORE.bind(app_data_dir);
     PEER_STORE.bind(app_data_dir);
-    let origin = active_default_origin();
-    if !origin.is_empty() && crate::net::base().is_empty() {
-        crate::net::sync_base_for_source(&origin);
-    }
+    crate::net::sync_base_for_source(&active_default_origin(), true);
+}
+
+pub fn flush_kv() {
+    STORE.flush_kv();
 }
 
 #[allow(unused_imports)]
 pub(crate) use commands::{
-    active_default_origin, active_image_decrypt, active_origins, active_source_id, invoke_active,
+    accepts_persisted_line, active_allowed_origins, active_default_origin, active_image_decrypt,
+    active_origins, active_source_id, active_source_id_opt, active_supports_account, invoke_active,
+    invoke_active_with_fallback,
 };
 
 #[cfg(test)]
@@ -112,10 +117,12 @@ mod tests {
                 media: None,
                 catalog: None,
                 links: None,
+                account: None,
             },
             code: code.into(),
             update_urls: vec![],
             signature: None,
+            code_sha256: Default::default(),
         }
     }
 
@@ -295,21 +302,21 @@ module.exports = {
         let err = invoke_source(store.clone(), ssrf_pkg, "init", json!({}), Some(5))
             .await
             .unwrap_err();
-        assert!(err.contains("白名单"), "unexpected err: {err}");
+        assert!(err.contains("SEC_POLICY_ALLOWLIST"), "unexpected err: {err}");
 
         // Safety: infinite loop is terminated cleanly by QuickJS interrupt handler.
         let loop_pkg = sample_pkg("1.0.0", "module.exports = { init() { while(true) {} } };");
         let err = invoke_source(store.clone(), loop_pkg, "init", json!({}), Some(1))
             .await
             .unwrap_err();
-        assert!(err.contains("超时") || err.contains("interrupted"), "unexpected err: {err}");
+        assert!(err.contains("SRC_TIMEOUT") || err.contains("interrupted"), "unexpected err: {err}");
 
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let base = repo_root.join("examples/sources/demo-offline");
         let mut m: SourceManifest = serde_json::from_str(&std::fs::read_to_string(base.join("manifest.json")).unwrap()).unwrap();
         m.runtime.entry = "inline".into();
         let code = std::fs::read_to_string(base.join("source.js")).unwrap();
-        let mut ex = SourcePackage { schema_version: 1, manifest: m, code, update_urls: vec![], signature: None };
+        let mut ex = SourcePackage { schema_version: 1, manifest: m, code, update_urls: vec![], signature: None, code_sha256: Default::default() };
         let (pkcs8, pub_b64) = ephemeral_keypair();
         let trusted = [("test-ephemeral", pub_b64.as_str())];
         sign_for_test(&mut ex, &pkcs8, "test-ephemeral", true);

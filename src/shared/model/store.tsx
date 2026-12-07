@@ -1,13 +1,43 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, platform as envPlatform, type InstalledSourceSummary, type SourceStateSnapshot } from "../api/api";
+import {
+  api,
+  canSilentReloginForSource,
+  DEFAULT_ACCOUNT_FEATURES,
+  platform as envPlatform,
+  resolveAccountFeatures,
+  type InstalledSourceSummary,
+  type ResolvedAccountFeatures,
+  type SourceStateSnapshot,
+} from "../api/api";
 import { exitDocumentFullscreen, getFullscreenElement } from "../lib/fullscreen";
-import { setSiteOrigin } from "../lib/html";
+import { setSiteOrigin } from "../lib/siteOrigin";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "../lib/securityMode";
+import {
+  claimSystemThemeOwner,
+  resolveSystemTheme,
+  subscribeSystemTheme,
+  syncNativeSystemBarTheme,
+} from "../lib/systemTheme";
 import type { User } from "../api/types";
 import { readStorage, STORAGE_KEYS } from "../storage/storage";
-import { pickGuestData, useAccountData, type GuestData } from "./accountData";
+import {
+  getHistorySnapshot,
+  pickGuestData,
+  useAccountData,
+  useHistory,
+  type GuestData,
+  type MergePeerLibraryOptions,
+  type MultiSourceMergeResult,
+  type PeerLibraryMergeInput,
+  type PeerLibraryMergeResult,
+  type SaveGuestOptions,
+} from "./accountData";
+import type { LanSourceLibraryBucket } from "../lan/types";
+import { normalizeHiddenPlaybackButtons, type PlaybackButton } from "./playbackControls";
 import { runSilentSourceUpdate } from "./sourceAutoUpdate";
 import { tr } from "../i18n";
+
+export { getHistorySnapshot, useHistory };
 
 export type Platform = "android" | "ios" | "windows" | "macos" | "linux" | "harmony";
 export type Theme = "dark" | "light";
@@ -32,7 +62,7 @@ export type Page =
   | FeedContext
   | { kind: "channel"; key: string; cate: string; name: string }
   | { kind: "ranks"; key: string }
-  | { kind: "settings"; key: string; section?: "内容偏好" }
+  | { kind: "settings"; key: string; section?: "content" }
   | { kind: "posts"; key: string }
   | { kind: "post"; key: string; id: number }
   | { kind: "topics"; key: string }
@@ -47,7 +77,7 @@ export type PageInput =
   | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
-  | { kind: "settings"; section?: "内容偏好" }
+  | { kind: "settings"; section?: "content" }
   | { kind: "posts" }
   | { kind: "post"; id: number }
   | { kind: "topics" }
@@ -106,7 +136,7 @@ type Persist = GuestData & {
   searchHist: string[];
   /** 上下划切集：多集视频上下滑就换集，而不是换下一部 */
   swipeEp: boolean;
-  /** 全局播放倍速：新视频与当前视频都沿用它（1 = 正常） */
+  /** 全局播放倍速，所有视频共用并持久化到本机 */
   playbackRate: number;
   /** 优先高清：有 HEVC 就用 HEVC，播不了自动回退标准 */
   preferHevc: boolean;
@@ -129,6 +159,8 @@ type Persist = GuestData & {
   skipOutroSecs: number;
   /** Mobile long-press left-half slow motion (0.5x); default false = whole-screen fast hold. */
   holdSlowEnabled: boolean;
+  /** Mobile Feed controls hidden from the on-screen chrome (`settings` is always visible). */
+  hiddenPlaybackButtons: PlaybackButton[];
   /** OLED burn-in protection: pixel shift on static UI and dimming when paused/idle. */
   oledGuard: boolean;
 };
@@ -137,9 +169,9 @@ const LS = STORAGE_KEYS.app;
 const DEFAULTS: Persist = {
   likes: [], favs: [], history: [], follows: [],
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, playbackRate: 1, preferHevc: true,
-  balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: true, enhanceMode: "off", enhanceStrength: "standard",
+  balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: false, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
-  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, oledGuard: false,
+  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
 };
 
 function clampSkipSecs(raw: unknown): number {
@@ -153,7 +185,10 @@ export const MAX_PLAYBACK_RATE = 10;
 /** 选择器中展示的全部档位：0.5–4x 用预设，往上每 0.5 递增到 10x。 */
 export const PLAYBACK_RATE_OPTIONS: readonly number[] = [
   ...PLAYBACK_RATES,
-  ...Array.from({ length: (MAX_PLAYBACK_RATE - PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) * 2 }, (_, i) => PLAYBACK_RATES[PLAYBACK_RATES.length - 1] + (i + 1) / 2),
+  ...Array.from(
+    { length: (MAX_PLAYBACK_RATE - PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) * 2 },
+    (_, i) => PLAYBACK_RATES[PLAYBACK_RATES.length - 1] + (i + 1) / 2,
+  ),
 ];
 
 /** Rates go up to 10x in 0.5 steps; downspeed keeps the fine-grained presets. */
@@ -162,7 +197,7 @@ export function normalizePlaybackRate(raw: unknown): number {
   if (!Number.isFinite(n)) return 1;
   const rate = Math.round(Math.min(MAX_PLAYBACK_RATE, Math.max(PLAYBACK_RATES[0], n)) * 100) / 100;
   if (rate <= PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) {
-    return PLAYBACK_RATES.some(value => Math.abs(value - rate) < .001) ? rate : 1;
+    return PLAYBACK_RATES.some((value) => Math.abs(value - rate) < 0.001) ? rate : 1;
   }
   return Math.round(Math.min(MAX_PLAYBACK_RATE, Math.max(PLAYBACK_RATES[PLAYBACK_RATES.length - 1], rate)) * 2) / 2;
 }
@@ -202,15 +237,30 @@ function normalizeHistory(raw: unknown): WatchProgress[] {
   return out;
 }
 
-function loadPersist(): Persist {
+const PERSIST_DEBOUNCE_MS = 400;
+type LoadedPersist = { value: Persist; needsInitialWrite: boolean; initialRaw: string | null };
+
+function isOnlyVolumeOrMutedChanged(prev: Persist, next: Persist): boolean {
+  const keys = Object.keys(next) as (keyof Persist)[];
+  for (const key of keys) {
+    if (key === "volume" || key === "muted") continue;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+}
+
+function loadPersistWithMeta(): LoadedPersist {
   try {
     const raw = readStorage(LS);
     const swipeMigration = readStorage(STORAGE_KEYS.swipeEp);
     if (!raw) {
-      try { localStorage.setItem(STORAGE_KEYS.swipeEp, "1"); } catch { /* ignore */ }
-      return DEFAULTS;
+      if (swipeMigration !== "1") {
+        try { localStorage.setItem(STORAGE_KEYS.swipeEp, "1"); } catch { /* ignore */ }
+      }
+      return { value: DEFAULTS, needsInitialWrite: false, initialRaw: null };
     }
-    const p = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Persist>) };
+    const saved = JSON.parse(raw) as Partial<Persist> | null;
+    const p = { ...DEFAULTS, ...saved };
     // 只在启动时应用；本次使用中取消静音不会关闭此偏好。
     const muteOnStartup = p.muteOnStartup !== false;
     /* 1.2.9 起上下划默认就是切集。老配置里 swipeEp 存的 false 是当年的默认值，
@@ -224,19 +274,55 @@ function loadPersist(): Persist {
     } catch { /* ignore */ }
     const fsIdleSecs = [0, 3, 5, 10].includes(p.fsIdleSecs) ? p.fsIdleSecs : DEFAULTS.fsIdleSecs;
     const startupTab: Tab = (["home", "search", "category", "profile"] as Tab[]).includes(p.startupTab) ? p.startupTab : "home";
-    const ambientGlow = p.ambientGlow !== false;
-    const playbackRate = normalizePlaybackRate(p.playbackRate);
+    const ambientGlow = p.ambientGlow === true;
     const balanceVolume = p.balanceVolume === true;
+    const playbackRate = normalizePlaybackRate(p.playbackRate);
     const enhanceMode = normalizeEnhanceMode(p.enhanceMode) ?? "off";
     const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
     const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
     const skipOutroSecs = clampSkipSecs(p.skipOutroSecs);
     const holdSlowEnabled = p.holdSlowEnabled === true;
+    const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(p.hiddenPlaybackButtons);
     const oledGuard = p.oledGuard === true;
     const idleControlsTransparency = normalizeIdleControlsTransparency(p.idleControlsTransparency);
-    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, playbackRate, balanceVolume, fsIdleSecs, idleControlsTransparency, startupTab, ambientGlow, enhanceMode, enhanceStrength, skipIntroSecs, skipOutroSecs, holdSlowEnabled, oledGuard, history: normalizeHistory(p.history) };
+    // Drop removed playback-wheel keys on upgrade while preserving all user data and preferences.
+    const {
+      playbackWheelEnabled: _pwe,
+      playbackWheel: _pw,
+      playbackWheelLandscape: _pwl,
+      playbackWheelSplit: _pws,
+      playbackWheelTransparency: _pwt,
+      playbackWheelHaptics: _pwh,
+      playbackWheelSize: _pwz,
+      playbackWheelEdgeMode: _pwem,
+      ...rest
+    } = p as Persist & Record<string, unknown>;
+    const normalized: Persist = {
+      ...rest,
+      swipeEp,
+      muteOnStartup,
+      muted: muteOnStartup || p.muted === true,
+      balanceVolume,
+      playbackRate,
+      fsIdleSecs,
+      idleControlsTransparency,
+      startupTab,
+      ambientGlow,
+      enhanceMode,
+      enhanceStrength,
+      skipIntroSecs,
+      skipOutroSecs,
+      holdSlowEnabled,
+      hiddenPlaybackButtons,
+      oledGuard,
+      history: normalizeHistory(p.history),
+    };
+    const serialized = JSON.stringify(normalized);
+    const rawMatches = raw === serialized
+      || (muteOnStartup && saved?.muted === false && raw === JSON.stringify({ ...normalized, muted: false }));
+    return { value: normalized, needsInitialWrite: !rawMatches, initialRaw: rawMatches ? raw : null };
   } catch {
-    return DEFAULTS;
+    return { value: DEFAULTS, needsInitialWrite: false, initialRaw: null };
   }
 }
 
@@ -252,7 +338,7 @@ function readThemePreference(): ThemePreference {
 
 function resolveTheme(preference: ThemePreference): Theme {
   if (preference !== "system") return preference;
-  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return resolveSystemTheme();
 }
 
 function applyTheme(theme: Theme) {
@@ -264,12 +350,13 @@ function applyTheme(theme: Theme) {
   if (meta && !root.hasAttribute("data-hg-launching")) {
     meta.content = theme === "light" ? "#eeece7" : "#121212";
   }
+  syncNativeSystemBarTheme(theme);
 }
 
 let themeTransitionTimer = 0;
 function beginThemeTransition() {
   const root = document.documentElement;
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (root.hasAttribute("data-hg-launching") || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   root.style.setProperty("--theme-transition-surface", getComputedStyle(root).getPropertyValue("--p-bg").trim());
   root.classList.add("theme-transitioning");
   window.clearTimeout(themeTransitionTimer);
@@ -292,17 +379,21 @@ type Store = {
   loginOpen: boolean; setLoginOpen: (b: boolean) => void;
   logout: () => Promise<void>;
   likes: number[]; favs: number[]; postLikes: number[]; postFavs: number[]; history: WatchProgress[]; follows: number[];
+  favSet: ReadonlySet<number>; postFavSet: ReadonlySet<number>; likeSet: ReadonlySet<number>; postLikeSet: ReadonlySet<number>; followSet: ReadonlySet<number>;
   favEpCounts: Record<number, number>;
   seedFavoriteEpisodes: (entries: Record<number, number>) => void;
   ackFavoriteEpisodes: (id: number, knownEpisodes: number) => void;
   isLiked: (id: number, ep?: number, kind?: "video" | "post") => boolean; isFav: (id: number, kind?: "video" | "post") => boolean;
+  isFollowing: (id: number) => boolean;
   toggleLikeLocal: (id: number) => boolean;
   toggleFavLocal: (id: number) => boolean;
   /** 记一条观看记录；`ep/t/dur` 省略时保留原进度，`ep` 变了就把进度归零 */
   addHistory: (id: number, ep?: number, t?: number, dur?: number) => void;
   clearHistory: () => Promise<void>;
   removeHistory: (ids: number[]) => Promise<void>;
-  mergePeerLibrary: (incoming: { favs?: readonly number[]; postFavs?: readonly number[]; history?: readonly WatchProgress[] }) => { addedFavs: number; addedPostFavs: number; updatedHistory: number };
+  mergePeerLibrary: (incoming: PeerLibraryMergeInput, targetOrOptions?: string | null | MergePeerLibraryOptions) => PeerLibraryMergeResult;
+  mergePeerLibraries: (buckets: Readonly<Record<string, PeerLibraryMergeInput>> | null | undefined, installedSourceIds?: Iterable<string>, expectedAccountScope?: string) => MultiSourceMergeResult;
+  exportSourceLibraries: (installedSourceIds?: Iterable<string>) => Record<string, LanSourceLibraryBucket>;
   toggleFollowLocal: (uid: number) => boolean;
   theater: boolean; setTheater: (v: boolean | ((p: boolean) => boolean)) => void;
   fs: boolean; setFs: (v: boolean | ((p: boolean) => boolean)) => void;
@@ -326,6 +417,7 @@ type Store = {
   skipIntroSecs: number; setSkipIntroSecs: (secs: number) => void;
   skipOutroSecs: number; setSkipOutroSecs: (secs: number) => void;
   holdSlowEnabled: boolean; setHoldSlowEnabled: (on: boolean) => void;
+  hiddenPlaybackButtons: PlaybackButton[]; setHiddenPlaybackButtons: (buttons: PlaybackButton[]) => void;
   oledGuard: boolean; setOledGuard: (on: boolean) => void;
   /** Test-only override for the super-resolution canvas size. */
   srTestScale: SuperResolutionTestScale; setSrTestScale: (scale: SuperResolutionTestScale) => void;
@@ -349,6 +441,7 @@ type Store = {
   sourceStateStatus: "loading" | "ready" | "unsupported";
   activeSource: InstalledSourceSummary | null;
   capabilities: ResolvedSourceCapabilities;
+  accountFeatures: ResolvedAccountFeatures;
   refreshSourceState: () => void;
 };
 
@@ -416,8 +509,84 @@ function readTestFaceMask(): SuperResolutionTestFaceMask {
   return raw === "1" ? 1 : raw === "0.5" ? 0.5 : 0;
 }
 
+export type NavigationActions = Pick<Store, "setTab" | "push" | "openRootPage" | "pop">;
+export type NavigationState = Pick<Store, "tab" | "stack" | "setTab" | "push" | "openRootPage" | "pop">;
+export type PlaybackChromeState = Pick<Store, "theater" | "setTheater" | "fs" | "setFs" | "clean" | "setClean" | "locked" | "setLocked">;
+export type PlaybackAudioState = Pick<Store, "muted" | "setMuted" | "volume" | "setVolume">;
+export type PlaybackUiState = PlaybackChromeState & PlaybackAudioState;
+export type LoginModalState = Pick<Store, "loginOpen" | "setLoginOpen">;
+export type AccountScopeState = Pick<Store, "accountScope" | "accountGeneration">;
+export type AccountState = Pick<
+  Store,
+  | "user" | "setUser" | "setLoginOpen" | "logout"
+  | "accountScope" | "accountSync" | "accountGeneration" | "syncAccount"
+  | "likes" | "favs" | "postLikes" | "postFavs" | "history" | "follows"
+  | "favSet" | "postFavSet" | "likeSet" | "postLikeSet" | "followSet"
+  | "favEpCounts" | "seedFavoriteEpisodes" | "ackFavoriteEpisodes"
+  | "isLiked" | "isFav" | "isFollowing"
+  | "setCollected" | "setLiked" | "setFollowing" | "actionPending"
+  | "toggleLikeLocal" | "toggleFavLocal" | "toggleFollowLocal"
+  | "addHistory" | "clearHistory" | "removeHistory" | "mergePeerLibrary" | "mergePeerLibraries" | "exportSourceLibraries"
+>;
+export type PreferencesState = Pick<
+  Store,
+  | "theme" | "themePreference" | "setTheme"
+  | "muteOnStartup" | "setMuteOnStartup"
+  | "swipeEp" | "setSwipeEp"
+  | "playbackRate" | "setPlaybackRate"
+  | "preferHevc" | "setPreferHevc"
+  | "balanceVolume" | "setBalanceVolume"
+  | "fsIdleSecs" | "setFsIdleSecs"
+  | "idleControlsTransparency" | "setIdleControlsTransparency"
+  | "startupTab" | "setStartupTab"
+  | "ambientGlow" | "setAmbientGlow"
+  | "enhanceMode" | "setEnhanceMode"
+  | "enhanceStrength" | "setEnhanceStrength"
+  | "skipIntroSecs" | "setSkipIntroSecs"
+  | "skipOutroSecs" | "setSkipOutroSecs"
+  | "holdSlowEnabled" | "setHoldSlowEnabled"
+  | "hiddenPlaybackButtons" | "setHiddenPlaybackButtons"
+  | "oledGuard" | "setOledGuard"
+  | "srTestScale" | "setSrTestScale"
+  | "srTestDetailGain" | "setSrTestDetailGain"
+  | "srTestPortraitContrast" | "setSrTestPortraitContrast"
+  | "srTestDeblock" | "setSrTestDeblock"
+  | "srTestGrain" | "setSrTestGrain"
+  | "srTestFaceMask" | "setSrTestFaceMask"
+  | "searchHist" | "addSearch" | "removeSearch" | "clearSearchHist"
+  | "strictSecurity" | "strictSecurityReady" | "securityPending" | "cliRelaxed" | "setStrictSecurity"
+>;
+export type SourceStateValue = Pick<
+  Store,
+  "lineEpoch" | "sourceState" | "sourceStateStatus" | "activeSource" | "capabilities" | "accountFeatures" | "refreshSourceState"
+>;
+
 const Ctx = createContext<Store>(null as unknown as Store);
+const NavigationActionsCtx = createContext<NavigationActions>(null as unknown as NavigationActions);
+const NavigationCtx = createContext<NavigationState>(null as unknown as NavigationState);
+const PlaybackChromeCtx = createContext<PlaybackChromeState>(null as unknown as PlaybackChromeState);
+const PlaybackAudioCtx = createContext<PlaybackAudioState>(null as unknown as PlaybackAudioState);
+const LoginModalCtx = createContext<LoginModalState>(null as unknown as LoginModalState);
+const AccountScopeCtx = createContext<AccountScopeState>(null as unknown as AccountScopeState);
+const AccountCtx = createContext<AccountState>(null as unknown as AccountState);
+const PreferencesCtx = createContext<PreferencesState>(null as unknown as PreferencesState);
+const SourceStateCtx = createContext<SourceStateValue>(null as unknown as SourceStateValue);
+
 export const useStore = () => useContext(Ctx);
+export const useNavigationActions = () => useContext(NavigationActionsCtx);
+export const useNavigation = () => useContext(NavigationCtx);
+export const usePlaybackChrome = () => useContext(PlaybackChromeCtx);
+export const usePlaybackAudio = () => useContext(PlaybackAudioCtx);
+export function usePlaybackUi(): PlaybackUiState {
+  const chrome = useContext(PlaybackChromeCtx);
+  const audio = useContext(PlaybackAudioCtx);
+  return useMemo(() => ({ ...chrome, ...audio }), [chrome, audio]);
+}
+export const useLoginModal = () => useContext(LoginModalCtx);
+export const useAccountScope = () => useContext(AccountScopeCtx);
+export const useAccount = () => useContext(AccountCtx);
+export const usePreferences = () => useContext(PreferencesCtx);
+export const useSourceState = () => useContext(SourceStateCtx);
 let seq = 0;
 
 /* 独立订阅 Toast 列表：弹出/消失只重渲染 ToastHost，不惊动全应用 30 个 useStore() 页面 */
@@ -459,6 +628,16 @@ const subscribeToasts = (fn: () => void) => {
 };
 const getToasts = () => toastList;
 export const useToasts = () => useSyncExternalStore(subscribeToasts, getToasts);
+
+/** Show a transient toast without subscribing the caller to any React context. */
+export function showToast(msg: string, icon?: Toast["icon"], tag?: string) {
+  pushToastItem({ msg, icon, tag }, 2200);
+}
+
+/** Return the stable toast publisher without subscribing to monolithic StoreContext updates. */
+export function useToast() {
+  return showToast;
+}
 
 /** Show a toast that stays until explicitly dismissed or replaced by another same-tag toast. */
 export function showStickyToast(msg: string, icon?: Toast["icon"], tag?: string) {
@@ -511,7 +690,9 @@ export function useStickyToast(visible: boolean, msg: string, tag: string, icon?
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [p, setP] = useState<Persist>(loadPersist);
+  const initialPersistRef = useRef<LoadedPersist | null>(null);
+  if (!initialPersistRef.current) initialPersistRef.current = loadPersistWithMeta();
+  const [p, setP] = useState<Persist>(() => initialPersistRef.current!.value);
   const [themePreference, setThemePreferenceState] = useState<ThemePreference>(readThemePreference);
   const [theme, setThemeState] = useState<Theme>(() => resolveTheme(readThemePreference()));
   const themeRef = useRef(theme);
@@ -525,11 +706,70 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const [stack, setStack] = useState<Page[]>([]);
+  const persistRef = useRef<Persist>(p);
+  persistRef.current = p;
+  const guestOverrideRef = useRef<GuestData | null>(null);
+  const persistTimerRef = useRef<number | undefined>(undefined);
+  const persistDirtyRef = useRef(false);
+  const volumeOnlyPersistRef = useRef(false);
+  const initialWriteNeededRef = useRef(initialPersistRef.current.needsInitialWrite);
+  const lastPersistEffectRef = useRef<Persist>(p);
+  const lastWrittenJsonRef = useRef<string | null>(initialPersistRef.current.initialRaw);
+  const initialGuestRef = useRef<GuestData | null>(null);
+  if (!initialGuestRef.current) initialGuestRef.current = pickGuestData(p);
+  const clearPersistTimer = useCallback(() => {
+    if (persistTimerRef.current !== undefined) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = undefined;
+    }
+  }, []);
+  const writePersistNow = useCallback(() => {
+    clearPersistTimer();
+    persistDirtyRef.current = false;
+    const payload = guestOverrideRef.current ? { ...persistRef.current, ...guestOverrideRef.current } : persistRef.current;
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastWrittenJsonRef.current) return;
+    try {
+      localStorage.setItem(LS, serialized);
+      lastWrittenJsonRef.current = serialized;
+    } catch { /* ignore */ }
+  }, [clearPersistTimer]);
   // Guest library writes must not roll back sound, quality, gestures or search preferences.
-  const account = useAccountData(
-    pickGuestData(p),
-    data => setP(previous => ({ ...previous, ...pickGuestData(data) })),
-  );
+  const saveGuest = useCallback((data: GuestData, options?: SaveGuestOptions) => {
+    const picked = pickGuestData(data);
+    if (options?.quiet) {
+      guestOverrideRef.current = picked;
+      if (options.flush) {
+        clearPersistTimer();
+        persistDirtyRef.current = false;
+        const serialized = JSON.stringify({ ...persistRef.current, ...picked });
+        if (serialized !== lastWrittenJsonRef.current) {
+          try {
+            localStorage.setItem(LS, serialized);
+            lastWrittenJsonRef.current = serialized;
+          } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
+    guestOverrideRef.current = null;
+    const prevPersist = persistRef.current;
+    const nextPersist = { ...prevPersist, ...picked };
+    persistRef.current = nextPersist;
+    if (options?.flush) {
+      clearPersistTimer();
+      persistDirtyRef.current = false;
+      const serialized = JSON.stringify(nextPersist);
+      if (serialized !== lastWrittenJsonRef.current) {
+        try {
+          localStorage.setItem(LS, serialized);
+          lastWrittenJsonRef.current = serialized;
+        } catch { /* ignore */ }
+      }
+    }
+    setP((previous) => (previous === prevPersist ? nextPersist : { ...previous, ...picked }));
+  }, [clearPersistTimer]);
+  const account = useAccountData(initialGuestRef.current, saveGuest);
   const { user, setUser } = account;
   const accountRef = useRef(account); accountRef.current = account;
   const [loginOpen, setLoginOpen] = useState(false);
@@ -547,6 +787,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const sourceReqRef = useRef(0);
   const loadedSourceIdRef = useRef<string | null | undefined>(undefined);
   const pendingEpochBumpRef = useRef(false);
+  const initialSourceReadyRef = useRef<Promise<void> | null>(null);
+  const resolveInitialSourceReadyRef = useRef<(() => void) | null>(null);
+  if (!initialSourceReadyRef.current) {
+    initialSourceReadyRef.current = new Promise<void>((resolve) => {
+      resolveInitialSourceReadyRef.current = resolve;
+    });
+  }
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -556,31 +803,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const loadSourceState = useCallback((bumpEpoch = false) => {
     if (bumpEpoch === true) pendingEpochBumpRef.current = true;
     const req = ++sourceReqRef.current;
+    const markSourceReady = () => {
+      resolveInitialSourceReadyRef.current?.();
+      resolveInitialSourceReadyRef.current = null;
+    };
     void api.sourceState()
       .then((snap) => {
         if (!mountedRef.current || req !== sourceReqRef.current) return;
         if (snap && typeof snap === "object" && Array.isArray(snap.sources)) {
-          const nextSourceId =
-            snap.sources.find((s) => s.active)?.id ??
-            snap.activeSourceId ??
-            null;
+          const nextSource =
+            snap.sources.find((s) => s.active) ??
+            (snap.activeSourceId
+              ? snap.sources.find((s) => s.id === snap.activeSourceId) ?? null
+              : null);
+          const nextSourceId = nextSource?.id ?? null;
           const prevSourceId = loadedSourceIdRef.current;
           loadedSourceIdRef.current = nextSourceId;
           const sourceChanged = prevSourceId !== undefined && prevSourceId !== nextSourceId;
           const shouldBump = pendingEpochBumpRef.current || sourceChanged;
           pendingEpochBumpRef.current = false;
+          accountRef.current.setGuestSource(nextSourceId);
+          accountRef.current.setAccountEnabled(nextSource ? !!nextSource.capabilities.account : false);
+          accountRef.current.setAccountFeatures(resolveAccountFeatures(nextSource));
+          accountRef.current.setSilentReloginEnabled(canSilentReloginForSource(nextSource));
+          markSourceReady();
           setSourceState(snap);
           if (shouldBump) {
             setLineEpoch((n) => n + 1);
           }
         } else {
           pendingEpochBumpRef.current = false;
+          accountRef.current.setGuestSource(null);
+          accountRef.current.setAccountEnabled(true);
+          accountRef.current.setAccountFeatures(DEFAULT_ACCOUNT_FEATURES);
+          accountRef.current.setSilentReloginEnabled(true);
+          markSourceReady();
           setSourceState("unsupported");
         }
       })
       .catch(() => {
         if (!mountedRef.current || req !== sourceReqRef.current) return;
         pendingEpochBumpRef.current = false;
+        accountRef.current.setGuestSource(null);
+        accountRef.current.setAccountEnabled(true);
+        accountRef.current.setAccountFeatures(DEFAULT_ACCOUNT_FEATURES);
+        accountRef.current.setSilentReloginEnabled(true);
+        markSourceReady();
         setSourceState("unsupported");
       });
   }, []);
@@ -659,16 +927,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [sourceState, activeSource]);
 
+  const accountFeatures = useMemo<ResolvedAccountFeatures>(
+    () => resolveAccountFeatures(activeSource),
+    [activeSource],
+  );
+  const canSilentRelogin = useMemo(
+    () => canSilentReloginForSource(activeSource),
+    [activeSource],
+  );
+
   const prevSourceIdRef = useRef<string | null | undefined>(undefined);
   const readBootRef = useRef<() => void>(() => {});
   useLayoutEffect(() => {
     accountRef.current.setGuestSource(activeSource?.id ?? null);
-  }, [activeSource?.id]);
+    accountRef.current.setAccountEnabled(capabilities.account);
+    accountRef.current.setAccountFeatures(accountFeatures);
+    accountRef.current.setSilentReloginEnabled(canSilentRelogin);
+  }, [activeSource?.id, capabilities.account, accountFeatures, canSilentRelogin]);
   useEffect(() => {
     if (sourceState === null) return;
     const nextId = activeSource?.id ?? null;
     if (prevSourceIdRef.current !== undefined && prevSourceIdRef.current !== nextId) {
-      setStack([]);
+      setStack((s) => {
+        const kept = s.filter((p) => p.kind === "settings");
+        return kept.length === s.length ? s : kept;
+      });
       // Run app_boot AFTER useLayoutEffect has updated guestSourceId & generation,
       // so setGuestSource cannot invalidate restoreSession when switching back to a logged-in source.
       readBootRef.current();
@@ -676,8 +959,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     prevSourceIdRef.current = nextId;
   }, [sourceState, activeSource?.id]);
 
+  useEffect(() => claimSystemThemeOwner(), []);
+
   useEffect(() => {
-    const media = matchMedia("(prefers-color-scheme: dark)");
     const sync = () => {
       const next = resolveTheme(themePreference);
       if (themeRef.current !== next) beginThemeTransition();
@@ -686,27 +970,67 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
     sync();
     if (themePreference === "system") {
-      media.addEventListener?.("change", sync);
-      return () => media.removeEventListener?.("change", sync);
+      return subscribeSystemTheme(sync);
     }
   }, [themePreference]);
 
   useLayoutEffect(() => {
     applyTheme(theme);
-    try { localStorage.setItem(STORAGE_KEYS.theme, themePreference); } catch { /* ignore */ }
-  }, [theme, themePreference]);
+  }, [theme]);
 
   const setTheme = useCallback((next: ThemePreference) => {
     const resolved = resolveTheme(next);
     if (resolved !== themeRef.current) beginThemeTransition();
     themeRef.current = resolved;
+    try { localStorage.setItem(STORAGE_KEYS.theme, next); } catch { /* ignore */ }
     setThemePreferenceState(next);
     setThemeState(resolved);
   }, []);
 
   useEffect(() => {
-    try { localStorage.setItem(LS, JSON.stringify(p)); } catch { /* ignore */ }
-  }, [p]);
+    if (initialWriteNeededRef.current) {
+      initialWriteNeededRef.current = false;
+      lastPersistEffectRef.current = p;
+      writePersistNow();
+      return;
+    }
+    const previous = lastPersistEffectRef.current;
+    if (p === previous) return;
+    lastPersistEffectRef.current = p;
+    const deferVolume = volumeOnlyPersistRef.current
+      && previous.volume !== p.volume
+      && isOnlyVolumeOrMutedChanged(previous, p);
+    volumeOnlyPersistRef.current = false;
+    if (deferVolume) {
+      persistDirtyRef.current = true;
+      clearPersistTimer();
+      persistTimerRef.current = window.setTimeout(() => {
+        persistTimerRef.current = undefined;
+        if (persistDirtyRef.current) writePersistNow();
+      }, PERSIST_DEBOUNCE_MS);
+      return;
+    }
+    writePersistNow();
+  }, [p, clearPersistTimer, writePersistNow]);
+
+  useEffect(() => {
+    const flushIfDirty = () => {
+      if (persistDirtyRef.current) writePersistNow();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === "hidden") flushIfDirty();
+    };
+    window.addEventListener("pagehide", flushIfDirty);
+    window.addEventListener("beforeunload", flushIfDirty);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      flushIfDirty();
+      clearPersistTimer();
+      window.removeEventListener("pagehide", flushIfDirty);
+      window.removeEventListener("beforeunload", flushIfDirty);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [clearPersistTimer, writePersistNow]);
 
   useEffect(() => {
     let request = 0;
@@ -714,7 +1038,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const readBoot = () => {
       const current = ++request;
       const generation = accountRef.current.generation();
-      void api.boot().then((r) => {
+      const bootReq = api.boot();
+      void Promise.all([bootReq, initialSourceReadyRef.current]).then(([r]) => {
         if (!active || current !== request) return;
         setSiteOrigin(r.base || "");
         accountRef.current.restoreSession(r.user && (r.user as User).id ? r.user as User : null, r.base || "", generation);
@@ -743,7 +1068,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setStrictSecurity = useCallback(async (on: boolean) => {
-    if (!strictSecurityReady) throw new Error(tr("安全设置尚未读取，请重新启动应用"));
+    if (!strictSecurityReady) throw new Error(tr("shared.securitySettingNotReadyYetPlease"));
     setSecurityPending(true);
     try {
       const saved = await api.securitySet(on);
@@ -754,9 +1079,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [strictSecurityReady]);
 
-  const toast = useCallback((msg: string, icon?: Toast["icon"], tag?: string) => {
-    pushToastItem({ msg, icon, tag }, 2200);
-  }, []);
+  const toast = showToast;
   /** 自动选线切换成功后由 `autoLine.ts` 派发，这里只负责显示 */
   useEffect(() => {
     const onLine = (e: Event) => {
@@ -779,7 +1102,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       if (now - last < 60_000) return;
       last = now;
-      pushToastItem({ msg: tr("线路全部不可用，请检查网络或代理"), icon: "info" }, 3600);
+      pushToastItem({ msg: tr("shared.allLinesUnreachableCheckYourNetwork"), icon: "info" }, 3600);
     };
     window.addEventListener("hg:line-down", onDown);
     return () => window.removeEventListener("hg:line-down", onDown);
@@ -793,11 +1116,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const bump = () => setLineEpoch((n) => n + 1);
     window.addEventListener("hg:line-changed", bump);
     window.addEventListener("hg:proxy-changed", bump);
-    window.addEventListener("hg:source-changed", bump);
     return () => {
       window.removeEventListener("hg:line-changed", bump);
       window.removeEventListener("hg:proxy-changed", bump);
-      window.removeEventListener("hg:source-changed", bump);
     };
   }, []);
 
@@ -862,7 +1183,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     await accountRef.current.logout();
-    toast(tr("已退出登录"), "info");
+    toast(tr("shared.signedOut"), "info");
   }, [toast]);
 
   const setTheater = useCallback((v: boolean | ((prev: boolean) => boolean)) => {
@@ -934,29 +1255,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setHoldSlowEnabled = useCallback((on: boolean) => {
     setP((s) => ({ ...s, holdSlowEnabled: on }));
   }, []);
+  const setHiddenPlaybackButtons = useCallback((buttons: PlaybackButton[]) => {
+    const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(buttons);
+    setP((s) => ({ ...s, hiddenPlaybackButtons }));
+  }, []);
   const setOledGuard = useCallback((on: boolean) => {
     setP((s) => ({ ...s, oledGuard: on }));
   }, []);
   const setVolume = useCallback((v: number) => {
     const volume = Math.max(0, Math.min(1, v));
     if (volume > 0) lastVolumeRef.current = volume;
+    volumeOnlyPersistRef.current = true;
     setP((s) => ({ ...s, volume, muted: volume === 0 }));
   }, []);
 
-  const value = useMemo<Store>(() => ({
-    platform: envPlatform,
-    theme, themePreference, setTheme,
+  const sourceStateValue = useMemo<SourceStateValue>(() => ({
+    lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, accountFeatures, refreshSourceState,
+  }), [lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, accountFeatures, refreshSourceState]);
+
+  const navigationActionsValue = useMemo<NavigationActions>(() => ({
+    setTab, push, openRootPage, pop,
+  }), [setTab, push, openRootPage, pop]);
+
+  const navigationValue = useMemo<NavigationState>(() => ({
     tab, setTab, stack, push, openRootPage, pop,
-    user, setUser, loginOpen, setLoginOpen, logout,
+  }), [tab, setTab, stack, push, openRootPage, pop]);
+
+  const playbackChromeValue = useMemo<PlaybackChromeState>(() => ({
+    theater, setTheater, fs, setFs, clean, setClean, locked, setLocked,
+  }), [theater, setTheater, fs, setFs, clean, setClean, locked, setLocked]);
+
+  const playbackAudioValue = useMemo<PlaybackAudioState>(() => ({
+    muted: p.muted, setMuted, volume: p.volume, setVolume,
+  }), [p.muted, setMuted, p.volume, setVolume]);
+
+  const loginModalValue = useMemo<LoginModalState>(() => ({
+    loginOpen, setLoginOpen,
+  }), [loginOpen, setLoginOpen]);
+
+  const accountScopeValue = useMemo<AccountScopeState>(() => ({
+    accountScope: account.accountScope, accountGeneration: account.generation,
+  }), [account.accountScope, account.generation]);
+
+  const accountValue = useMemo<AccountState>(() => ({
+    user, setUser, setLoginOpen, logout,
     accountScope: account.accountScope, accountSync: account.accountSync, syncAccount: account.syncAccount,
     accountGeneration: account.generation,
-    likes: account.likes, favs: account.favs, postLikes: account.postLikes, postFavs: account.postFavs, history: account.history, follows: account.follows,
+    likes: account.likes, favs: account.favs, postLikes: account.postLikes, postFavs: account.postFavs,
+    favSet: account.favSet, postFavSet: account.postFavSet, likeSet: account.likeSet, postLikeSet: account.postLikeSet, followSet: account.followSet,
+    get history() { return getHistorySnapshot(); }, follows: account.follows,
     favEpCounts: account.favEpCounts, seedFavoriteEpisodes: account.seedFavoriteEpisodes, ackFavoriteEpisodes: account.ackFavoriteEpisodes,
-    isLiked: account.isLiked, isFav: account.isFav,
+    isLiked: account.isLiked, isFav: account.isFav, isFollowing: account.isFollowing,
     setCollected: account.setCollected, setLiked: account.setLiked, setFollowing: account.setFollowing, actionPending: account.actionPending,
     toggleLikeLocal: account.toggleLikeLocal, toggleFavLocal: account.toggleFavLocal, toggleFollowLocal: account.toggleFollowLocal,
-    addHistory: account.addHistory, clearHistory: account.clearHistory, removeHistory: account.removeHistory, mergePeerLibrary: account.mergePeerLibrary,
-    muted: p.muted, setMuted, volume: p.volume, setVolume, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked,
+    addHistory: account.addHistory, clearHistory: account.clearHistory, removeHistory: account.removeHistory, mergePeerLibrary: account.mergePeerLibrary, mergePeerLibraries: account.mergePeerLibraries, exportSourceLibraries: account.exportSourceLibraries,
+  }), [user, setUser, setLoginOpen, logout, account]);
+
+  const preferencesValue = useMemo<PreferencesState>(() => ({
+    theme, themePreference, setTheme,
     muteOnStartup: p.muteOnStartup, setMuteOnStartup,
     swipeEp: p.swipeEp, setSwipeEp,
     playbackRate: p.playbackRate, setPlaybackRate,
@@ -971,6 +1327,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     skipIntroSecs: p.skipIntroSecs, setSkipIntroSecs,
     skipOutroSecs: p.skipOutroSecs, setSkipOutroSecs,
     holdSlowEnabled: p.holdSlowEnabled, setHoldSlowEnabled,
+    hiddenPlaybackButtons: p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     oledGuard: p.oledGuard, setOledGuard,
     srTestScale, setSrTestScale,
     srTestDetailGain, setSrTestDetailGain,
@@ -980,12 +1337,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     srTestFaceMask, setSrTestFaceMask,
     searchHist: p.searchHist, addSearch, removeSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
-    get toasts() { return toastList; }, toast, lineEpoch,
-    sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState,
-  }), [theme, themePreference, setTheme, tab, setTab, stack, push, openRootPage, pop, user, loginOpen, logout,
-    p, account, setIdleControlsTransparency,
-    setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setBalanceVolume, setFsIdleSecs, setStartupTab, setAmbientGlow, setEnhanceMode, setEnhanceStrength, setSkipIntroSecs, setSkipOutroSecs, setHoldSlowEnabled, setOledGuard, srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask, setVolume, addSearch, removeSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
-    toast, lineEpoch, sourceState, sourceStateStatus, activeSource, capabilities, refreshSourceState, theater, setTheater, fs, setFs, clean, setClean, locked, setLocked]);
+  }), [
+    theme, themePreference, setTheme,
+    p.muteOnStartup, setMuteOnStartup,
+    p.swipeEp, setSwipeEp,
+    p.playbackRate, setPlaybackRate,
+    p.preferHevc, setPreferHevc,
+    p.balanceVolume, setBalanceVolume,
+    p.fsIdleSecs, setFsIdleSecs,
+    p.idleControlsTransparency, setIdleControlsTransparency,
+    p.startupTab, setStartupTab,
+    p.ambientGlow, setAmbientGlow,
+    p.enhanceMode, setEnhanceMode,
+    p.enhanceStrength, setEnhanceStrength,
+    p.skipIntroSecs, setSkipIntroSecs,
+    p.skipOutroSecs, setSkipOutroSecs,
+    p.holdSlowEnabled, setHoldSlowEnabled,
+    p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
+    p.oledGuard, setOledGuard,
+    srTestScale, srTestDetailGain, srTestPortraitContrast, srTestDeblock, srTestGrain, srTestFaceMask,
+    p.searchHist, addSearch, removeSearch, clearSearchHist,
+    strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
+  ]);
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  const value = useMemo<Store>(() => ({
+    platform: envPlatform,
+    ...preferencesValue,
+    ...navigationValue,
+    ...accountValue,
+    ...loginModalValue,
+    ...playbackChromeValue,
+    ...playbackAudioValue,
+    ...sourceStateValue,
+    get history() { return getHistorySnapshot(); },
+    get toasts() { return toastList; }, toast,
+  }), [preferencesValue, navigationValue, accountValue, loginModalValue, playbackChromeValue, playbackAudioValue, sourceStateValue, toast]);
+
+  return (
+    <SourceStateCtx.Provider value={sourceStateValue}>
+      <NavigationActionsCtx.Provider value={navigationActionsValue}>
+        <NavigationCtx.Provider value={navigationValue}>
+          <PlaybackChromeCtx.Provider value={playbackChromeValue}>
+            <PlaybackAudioCtx.Provider value={playbackAudioValue}>
+              <LoginModalCtx.Provider value={loginModalValue}>
+                <AccountScopeCtx.Provider value={accountScopeValue}>
+                  <AccountCtx.Provider value={accountValue}>
+                    <PreferencesCtx.Provider value={preferencesValue}>
+                      <Ctx.Provider value={value}>{children}</Ctx.Provider>
+                    </PreferencesCtx.Provider>
+                  </AccountCtx.Provider>
+                </AccountScopeCtx.Provider>
+              </LoginModalCtx.Provider>
+            </PlaybackAudioCtx.Provider>
+          </PlaybackChromeCtx.Provider>
+        </NavigationCtx.Provider>
+      </NavigationActionsCtx.Provider>
+    </SourceStateCtx.Provider>
+  );
 }

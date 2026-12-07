@@ -10,7 +10,7 @@ use tauri::State;
 pub async fn debug_log(app: tauri::AppHandle, msg: String) -> Result<(), String> {
     use tauri::Manager;
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    crate::logging::append_debug(&dir, &msg)
+    tokio::task::spawn_blocking(move || crate::logging::append_debug(&dir, &msg)).await.map_err(|e| e.to_string())?
 }
 
 /// 网络自检：系统代理 / DNS / 连通性快照，用于远程定位「打不开」。
@@ -19,19 +19,17 @@ pub async fn net_diag() -> Result<Value, String> {
     Ok(crate::net::diagnose().await)
 }
 
-/// 切换移动端屏幕方向（iOS 原生旋转：横屏 Landscape / 竖屏 Portrait）。
+/// 切换移动端屏幕方向（iOS / HarmonyOS 原生旋转：横屏 Landscape / 竖屏 Portrait）。
 #[tauri::command]
 pub async fn set_orientation(app: tauri::AppHandle, landscape: bool) -> Result<(), String> {
     #[cfg(target_os = "ios")]
-    {
-        let _ = app.run_on_main_thread(move || {
-            crate::ios_layout::request_orientation(landscape);
-        });
-    }
+    let _ = app.run_on_main_thread(move || crate::ios_layout::request_orientation(landscape));
+    #[cfg(target_env = "ohos")]
+    crate::ohos_window::set_orientation(landscape).await;
     #[cfg(not(target_os = "ios"))]
-    {
-        let _ = (&app, landscape);
-    }
+    let _ = &app;
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    let _ = landscape;
     Ok(())
 }
 
@@ -59,15 +57,17 @@ pub fn set_text_interaction(app: tauri::AppHandle, enabled: bool) -> Result<(), 
 #[tauri::command]
 pub async fn app_boot(state: State<'_, Api>) -> Result<Value, String> {
     let origin = base();
-    if crate::network_policy::strict_security() {
+    let account_supported = crate::source::active_supports_account();
+    if account_supported && crate::network_policy::strict_security() {
         state.session.reconcile_on_boot(&origin).await;
     }
     let origin = base();
-    let credentials_allowed = crate::session::boot_credentials_visible(
-        crate::network_policy::strict_security(),
-        crate::net::trusted_auth_origin(&origin),
-        state.session.token(&origin).is_some(),
-    );
+    let credentials_allowed = account_supported
+        && crate::session::boot_credentials_visible(
+            crate::network_policy::strict_security(),
+            crate::net::trusted_auth_origin(&origin),
+            state.session.token(&origin).is_some(),
+        );
     Ok(json!({
         "user": if credentials_allowed { state.session.user(&origin) } else { Value::Null },
         "logged_in": credentials_allowed && state.session.token(&origin).is_some(),
@@ -93,7 +93,7 @@ pub async fn security_set(strict: bool) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn cache_stats(app: tauri::AppHandle) -> Result<crate::cache::CacheStatsReport, String> {
-    Ok(crate::cache::cache_stats(&app))
+    tokio::task::spawn_blocking(move || crate::cache::cache_stats(&app)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -103,5 +103,5 @@ pub async fn cache_clear(webview: tauri::Webview) -> Result<crate::cache::CacheC
 
 #[tauri::command]
 pub async fn cache_set_limit(app: tauri::AppHandle, limit_mb: u64) -> Result<crate::cache::CacheStatsReport, String> {
-    crate::cache::set_limit_mb(&app, limit_mb)
+    tokio::task::spawn_blocking(move || crate::cache::set_limit_mb(&app, limit_mb)).await.map_err(|e| e.to_string())?
 }

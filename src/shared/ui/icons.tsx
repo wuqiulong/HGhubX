@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useId } from "react";
 
 type P = { size?: number; className?: string; style?: React.CSSProperties; strokeWidth?: number };
 const S = (d: React.ReactNode, fill = false) =>
@@ -62,6 +62,8 @@ export const IPip = S(<><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><r
 export const ISidebar = S(<><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></>);
 export const IChevronUp = S(<path d="m6 14 6-6 6 6" />);
 export const IChevronDown = S(<path d="m6 10 6 6 6-6" />);
+export const IToTop = S(<><path d="M5.5 5h13" /><path d="M12 19V9" /><path d="m7.5 13.5 4.5-4.5 4.5 4.5" /></>);
+export const IToBottom = S(<><path d="M5.5 19h13" /><path d="M12 5v10" /><path d="m7.5 10.5 4.5 4.5 4.5-4.5" /></>);
 export const ISortDesc = S(<><path d="M12 3.5v16" /><path d="m5.8 13.7 6.2 6.2 6.2-6.2" /></>);
 export const ISortAsc = S(<><path d="M12 20.5v-16" /><path d="m5.8 10.3 6.2-6.2 6.2 6.2" /></>);
 export const IRestore = S(<><rect x="4" y="8" width="12" height="12" rx="1.5" /><path d="M8 5V4h12v12h-1" /></>);
@@ -71,15 +73,16 @@ export const ISun = S(<><circle cx="12" cy="12" r="3.4" /><path d="M12 2.8v2.2M1
 export const IMoon = S(<path d="M16.5 13.2A6.6 6.6 0 0 1 10.2 5 6.8 6.8 0 1 0 16.5 13.2Z" />);
 
 export function Logo({ size = 28, className = "" }: { size?: number; className?: string }) {
+  const gradId = `logo-x-night-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" className={className} aria-hidden>
       <defs>
-        <linearGradient id="logo-x-night" x1="4" y1="0" x2="60" y2="64" gradientUnits="userSpaceOnUse">
+        <linearGradient id={gradId} x1="4" y1="0" x2="60" y2="64" gradientUnits="userSpaceOnUse">
           <stop stopColor="#06465b" />
           <stop offset="1" stopColor="#002837" />
         </linearGradient>
       </defs>
-      <rect width="64" height="64" rx="17.455" fill="url(#logo-x-night)" />
+      <rect width="64" height="64" rx="17.455" fill={`url(#${gradId})`} />
       <rect x=".65" y=".65" width="62.7" height="62.7" rx="16.8" fill="none" stroke="#60cdff" strokeOpacity=".14" strokeWidth=".8" />
       <g transform="translate(-2.909091 -2.909091) scale(1.4545455)">
         <path d="M14 13v22M14 24h10M24 13v22" stroke="#60cdff" strokeWidth="4.4" strokeLinecap="round" fill="none" />

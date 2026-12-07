@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 
 static PENDING_DEEP_LINK: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
+#[cfg(all(desktop, not(target_env = "ohos")))]
 pub(crate) fn set_pending_deep_link(url: String) {
     if let Ok(mut guard) = PENDING_DEEP_LINK.lock() {
         *guard = Some(url);
@@ -106,7 +107,7 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
         }
     }
     if let Some(urls) = expand_import_urls(trimmed) {
-        let mut last_err = String::from("拉取远程视频源失败");
+        let mut last_err = crate::i18n_err::key("error.sourceFetchRemoteFailed");
         for url in urls {
             match host_http_request(
                 "GET",
@@ -137,11 +138,11 @@ async fn resolve_raw_input(input: &str) -> Result<String, String> {
                             || head.get(..14).is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
                             || head.get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"<html"));
                         if looks_html {
-                            return Err("该链接返回的是网页而非视频源文件，请填写原始文件链接或直接粘贴分享口令".into());
+                            return Err("SOURCE_IMPORT_HTML_PAGE".into());
                         }
                         return Ok(text.to_string());
                     }
-                    last_err = format!("拉取远程视频源失败（HTTP {status}）");
+                    last_err = format!("SOURCE_IMPORT_HTTP:{status}");
                 }
                 Err(e) => last_err = e,
             }
@@ -157,14 +158,14 @@ pub(crate) async fn import_source_raw(
 ) -> Result<InstalledSourceSummary, String> {
     let raw = resolve_raw_input(input).await?;
     if parse_subscription(&raw, &HashSet::new())?.is_some() {
-        return Err("这是订阅清单，暂不支持在此直接导入；请在手机/电脑端「视频源管理」中导入订阅后，再推送或同步到电视".into());
+        return Err(crate::i18n_err::key("error.sourceSubscriptionNotSupportedDirect"));
     }
-    let pkg = decode_package_input(&raw)?;
+    let pkg = Arc::new(decode_package_input(&raw)?);
     validate_package(&pkg)?;
     let store = store_arc();
     let sig_info = verify_package(&pkg, store.allow_untrusted())?;
     // Smoke-test loading & optional init() inside QuickJS before installing!
-    invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await?;
+    invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
     let summary = store.install(pkg, sig_info, activate)?;
     if activate {
         let _ = store.activate(Some(summary.id.clone()));
@@ -183,7 +184,7 @@ pub async fn source_state() -> Result<SourceStateSnapshot, String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SourceResolveResult {
-    Imported { summary: InstalledSourceSummary },
+    Imported { summary: Box<InstalledSourceSummary> },
     Subscription { preview: SubscriptionPreview },
 }
 
@@ -223,22 +224,22 @@ pub async fn source_resolve_import(
     if let Some(preview) = parse_subscription(&raw, &installed_ids)? {
         return Ok(SourceResolveResult::Subscription { preview });
     }
-    let pkg = decode_package_input(&raw)?;
+    let pkg = Arc::new(decode_package_input(&raw)?);
     validate_package(&pkg)?;
     let store = store_arc();
     let sig_info = verify_package(&pkg, store.allow_untrusted())?;
-    invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await?;
+    invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await?;
     let should_activate = activate.unwrap_or(false);
     let summary = store.install(pkg, sig_info, should_activate)?;
     if should_activate {
         let _ = store.activate(Some(summary.id.clone()));
         sync_active_source_side_effects();
         return Ok(SourceResolveResult::Imported {
-            summary: InstalledSourceSummary { active: true, ..summary },
+            summary: Box::new(InstalledSourceSummary { active: true, ..summary }),
         });
     }
     sync_active_source_side_effects();
-    Ok(SourceResolveResult::Imported { summary })
+    Ok(SourceResolveResult::Imported { summary: Box::new(summary) })
 }
 
 #[tauri::command]
@@ -249,7 +250,10 @@ pub async fn source_probe_subscription(
         return Ok(Vec::new());
     }
     if items.len() > MAX_SUBSCRIPTION_ITEMS {
-        return Err(format!("单次最多检测 {MAX_SUBSCRIPTION_ITEMS} 个站点"));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceProbeLimitExceeded",
+            MAX_SUBSCRIPTION_ITEMS,
+        ));
     }
     let sem = Arc::new(Semaphore::new(6));
     let mut join_set = JoinSet::new();
@@ -278,10 +282,13 @@ pub async fn source_import_subscription(
     activate_first: Option<bool>,
 ) -> Result<SubscriptionImportOutcome, String> {
     if items.is_empty() {
-        return Err("请至少选择一个站点".into());
+        return Err(crate::i18n_err::key("error.sourceSelectAtLeastOneSite"));
     }
     if items.len() > MAX_SUBSCRIPTION_ITEMS {
-        return Err(format!("单次最多导入 {MAX_SUBSCRIPTION_ITEMS} 个站点"));
+        return Err(crate::i18n_err::fmt1(
+            "error.sourceImportLimitExceeded",
+            MAX_SUBSCRIPTION_ITEMS,
+        ));
     }
 
     // Probe each selected site's MacCMS categories concurrently (bounded) so category shelves
@@ -320,7 +327,7 @@ pub async fn source_import_subscription(
 
     for (_, site, catalog) in probed {
         let pkg = match build_maccms_package(&site, catalog) {
-            Ok(p) => p,
+            Ok(p) => Arc::new(p),
             Err(error) => {
                 failed.push(SubscriptionImportFailure {
                     name: site.name,
@@ -341,7 +348,7 @@ pub async fn source_import_subscription(
                 continue;
             }
         };
-        if let Err(error) = invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6)).await {
+        if let Err(error) = invoke_source(store.clone(), Arc::clone(&pkg), "init", json!({}), Some(6)).await {
             failed.push(SubscriptionImportFailure {
                 name: site.name,
                 api: site.api,
@@ -373,7 +380,7 @@ pub async fn source_import_subscription(
         let first_err = failed
             .first()
             .map(|f| f.error.clone())
-            .unwrap_or_else(|| "导入失败".into());
+            .unwrap_or_else(|| crate::i18n_err::key("error.sourceImportFailed"));
         return Err(first_err);
     }
 
@@ -389,7 +396,7 @@ pub async fn source_import_subscription(
 fn sync_active_source_side_effects() {
     crate::media::clear_caches();
     let origin = active_default_origin();
-    crate::net::sync_base_for_source(&origin);
+    crate::net::sync_base_for_source(&origin, false);
 }
 
 #[tauri::command]
@@ -429,7 +436,7 @@ pub async fn source_set_allow_untrusted(allow: bool) -> Result<SourceStateSnapsh
 pub async fn source_export_share_code(id: String) -> Result<String, String> {
     let pkg = store_arc()
         .get_package(&id)
-        .ok_or_else(|| "视频源不存在".to_string())?;
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
     encode_share_code(&pkg)
 }
 
@@ -438,21 +445,21 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
     let store = store_arc();
     let current = store
         .get_package(&id)
-        .ok_or_else(|| "视频源不存在".to_string())?;
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
     if current.update_urls.is_empty() {
-        return Err("该视频源未配置更新链接（updateUrls）；请直接复制新口令覆盖导入".into());
+        return Err(crate::i18n_err::key("error.sourceNoUpdateUrls"));
     }
     let from_version = current.manifest.version.clone();
-    let mut last_err = String::from("所有更新链接均不可用");
+    let mut last_err = crate::i18n_err::key("error.sourceAllUpdateUrlsUnavailable");
     for url in &current.update_urls {
         match resolve_raw_input(url).await {
             Ok(raw) => {
                 let candidate = match decode_package_input(&raw) {
-                    Ok(p) => p,
+                    Ok(p) => Arc::new(p),
                     Err(e) => { last_err = e; continue; }
                 };
                 if candidate.manifest.id != id {
-                    last_err = "远程视频源 id 与当前源不一致，已拒绝覆盖".into();
+                    last_err = crate::i18n_err::key("error.sourceUpdateIdMismatch");
                     continue;
                 }
                 if let Err(e) = validate_package(&candidate) {
@@ -469,7 +476,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                         .sources
                         .into_iter()
                         .find(|s| s.id == id)
-                        .ok_or_else(|| "视频源不存在".to_string())?;
+                        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
                     return Ok(SourceUpdateOutcome {
                         updated: false,
                         from_version: from_version.clone(),
@@ -477,8 +484,8 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                         summary,
                     });
                 }
-                if let Err(e) = invoke_source(store.clone(), candidate.clone(), "init", json!({}), Some(6)).await {
-                    last_err = format!("新版视频源初始化失败，已保留旧版：{e}");
+                if let Err(e) = invoke_source(store.clone(), Arc::clone(&candidate), "init", json!({}), Some(6)).await {
+                    last_err = crate::i18n_err::fmt1("error.sourceUpdateInitFailed", e);
                     continue;
                 }
                 let origins_changed = current.manifest.network.origins != candidate.manifest.network.origins;
@@ -487,7 +494,7 @@ pub async fn source_check_update(id: String) -> Result<SourceUpdateOutcome, Stri
                 if summary.active {
                     crate::media::clear_caches();
                     if origins_changed || crate::net::base().is_empty() {
-                        crate::net::sync_base_for_source(&active_default_origin());
+                        crate::net::sync_base_for_source(&active_default_origin(), false);
                     }
                 }
                 return Ok(SourceUpdateOutcome {
@@ -508,7 +515,7 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
     let store = store_arc();
     let pkg = store
         .get_package(&id)
-        .ok_or_else(|| "视频源不存在".to_string())?;
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
     let started = Instant::now();
     let q = query.unwrap_or_default().trim().to_string();
     let (method, input) = if !q.is_empty() {
@@ -526,7 +533,7 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
     };
     let result = invoke_source_for_check(store, pkg, method, input).await.and_then(|val| {
         let items = val.get("items").and_then(Value::as_array)
-            .ok_or_else(|| "视频源返回的数据缺少条目列表".to_string())?;
+            .ok_or_else(|| crate::i18n_err::key("error.sourceMissingItemsList"))?;
         let sample_title = items.first()
             .and_then(|v| v.get("title").or_else(|| v.get("name")))
             .and_then(Value::as_str)
@@ -553,7 +560,18 @@ pub async fn source_test(id: String, query: Option<String>) -> Result<SourceTest
 pub(crate) fn active_origins() -> Vec<String> {
     store_arc()
         .active_package()
-        .map(|p| p.manifest.network.origins)
+        .map(|p| p.manifest.network.origins.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn active_allowed_origins() -> Vec<String> {
+    store_arc()
+        .active_package()
+        .map(|p| {
+            let mut origins = p.manifest.network.origins.clone();
+            origins.extend(p.manifest.network.publish_origins.iter().cloned());
+            origins
+        })
         .unwrap_or_default()
 }
 
@@ -564,14 +582,91 @@ pub(crate) fn active_default_origin() -> String {
 pub(crate) fn active_source_id() -> String {
     store_arc()
         .active_package()
-        .map(|p| p.manifest.id)
+        .map(|p| p.manifest.id.clone())
         .unwrap_or_default()
+}
+
+pub(crate) fn active_source_id_opt() -> Option<String> {
+    let id = active_source_id();
+    (!id.is_empty()).then_some(id)
+}
+
+pub(crate) fn active_supports_account() -> bool {
+    store_arc()
+        .active_package()
+        .map(|p| p.manifest.capabilities.account)
+        .unwrap_or(true)
+}
+
+pub(crate) struct PersistedLineMatch<'a> {
+    pub(crate) base: &'a str,
+    pub(crate) custom: bool,
+    pub(crate) saved_source_id: Option<&'a str>,
+    pub(crate) active_source_id: &'a str,
+    pub(crate) active_supports_lines: bool,
+    pub(crate) active_origins: &'a [String],
+    pub(crate) inactive_origins: &'a [String],
+    pub(crate) trusted_mirror: bool,
+    pub(crate) boot: bool,
+}
+
+pub(crate) fn persisted_line_matches_source(ctx: &PersistedLineMatch<'_>) -> bool {
+    if ctx.base.is_empty() || ctx.active_source_id.is_empty() {
+        return false;
+    }
+    if let Some(saved) = ctx.saved_source_id {
+        if saved != ctx.active_source_id {
+            return false;
+        }
+    }
+    let is_active_fixed = ctx.active_origins.iter().any(|o| o.eq_ignore_ascii_case(ctx.base));
+    if !ctx.boot {
+        return is_active_fixed || ctx.trusted_mirror;
+    }
+    if ctx.saved_source_id.is_some() || is_active_fixed || ctx.trusted_mirror {
+        return true;
+    }
+    if ctx.inactive_origins.iter().any(|o| o.eq_ignore_ascii_case(ctx.base)) {
+        return false;
+    }
+    ctx.custom || ctx.active_supports_lines
+}
+
+pub(crate) fn accepts_persisted_line(
+    base: &str,
+    custom: bool,
+    saved_source_id: Option<&str>,
+    boot: bool,
+) -> bool {
+    let snap = store_arc().snapshot();
+    let Some(active) = snap.sources.iter().find(|s| s.active) else {
+        return false;
+    };
+    let normalize = |raw: &String| crate::net::normalize_base(raw).unwrap_or_else(|| raw.trim_end_matches('/').to_string());
+    let active_origins: Vec<String> = active.origins.iter().map(normalize).collect();
+    let inactive_origins: Vec<String> = snap
+        .sources
+        .iter()
+        .filter(|s| s.id != active.id)
+        .flat_map(|s| s.origins.iter().map(normalize))
+        .collect();
+    persisted_line_matches_source(&PersistedLineMatch {
+        base,
+        custom,
+        saved_source_id,
+        active_source_id: &active.id,
+        active_supports_lines: active.capabilities.lines,
+        active_origins: &active_origins,
+        inactive_origins: &inactive_origins,
+        trusted_mirror: crate::lines::is_trusted_mirror(base),
+        boot,
+    })
 }
 
 pub(crate) fn active_image_decrypt() -> Option<([u8; 16], [u8; 16])> {
     let pkg = store_arc().active_package()?;
-    let cfg = pkg.manifest.media?.image_decrypt?;
-    super::manifest::parse_image_decrypt_bytes(&cfg).ok()
+    let cfg = pkg.manifest.media.as_ref()?.image_decrypt.as_ref()?;
+    super::manifest::parse_image_decrypt_bytes(cfg).ok()
 }
 
 pub(crate) async fn invoke_active(
@@ -583,8 +678,35 @@ pub(crate) async fn invoke_active(
     let store = store_arc();
     let pkg = store
         .active_package()
-        .ok_or_else(|| "尚未导入视频源，请先在「视频源」中导入口令或链接".to_string())?;
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotImportedYet"))?;
     super::runtime::invoke_source_with_ctx(store, pkg, method, input, auth_token, base_override, None).await
+}
+
+pub(crate) async fn invoke_active_with_fallback(
+    method: &str,
+    input: Value,
+    fallback_method: &str,
+    fallback_input: Value,
+    auth_token: Option<String>,
+    base_override: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<Value, String> {
+    let store = store_arc();
+    let pkg = store
+        .active_package()
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotImportedYet"))?;
+    super::runtime::invoke_source_with_fallback(
+        store,
+        pkg,
+        method,
+        input,
+        fallback_method,
+        fallback_input,
+        auth_token,
+        base_override,
+        timeout_secs,
+    )
+    .await
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<&Value> {
@@ -614,6 +736,7 @@ pub(crate) fn normalize_play_info(info: &mut Value) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_play_url(info: &Value) -> bool {
     non_empty_str(info.get("video_url")).is_some() || non_empty_str(info.get("video_url_hevc")).is_some()
 }

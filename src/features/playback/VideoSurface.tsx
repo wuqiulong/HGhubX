@@ -1,7 +1,7 @@
 import { useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
-import Hls from "hls.js";
-import { isLinuxWebKit, isMobile, platform } from "../../shared/api/api";
+import type Hls from "hls.js";
+import { isLinuxWebKit, isMobile, isPictureEnhanceSupported, platform } from "../../shared/api/api";
 import { PageCoveredContext } from "../../shared/model/pageVisibility";
 import { connectNativeMedia, playbackSource } from "./mediaTransport";
 import { hlsErrorMessage, mediaErrorMessage } from "./mediaErrors";
@@ -12,13 +12,83 @@ import { createHlsRecovery, type HlsRecovery } from "./hlsRecovery";
 import AmbientGlow, { isAmbientGlowSupported } from "./AmbientGlow";
 import { superResolutionRequested, superResolutionVariant, type SuperResolutionVariant } from "./superResolutionRequest";
 import type { PictureEnhancementSession } from "./PictureEnhancementCanvas";
-import { useStore, type EnhanceStrength } from "../../shared/model/store";
-import { setBalanceVolume } from "./balanceVolume";
+import type {
+  EnhanceStrength,
+  SuperResolutionTestDeblock,
+  SuperResolutionTestDetailGain,
+  SuperResolutionTestFaceMask,
+  SuperResolutionTestGrain,
+  SuperResolutionTestPortraitContrast,
+  SuperResolutionTestScale,
+  Toast,
+} from "../../shared/model/store";
+import { disposeBalanceVolume, setBalanceVolume } from "./balanceVolume";
 import { tr } from "../../shared/i18n";
 
 const OUTRO_COUNTDOWN_SECS = 5;
+const IS_LOW_MEM_TV = import.meta.env.VITE_APP_EDITION === "tv"
+  && (((typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined) ?? 4) <= 2);
 
-if (Hls.version) registerHlsVersion(Hls.version);
+type HlsCtor = typeof import("hls.js")["default"];
+type MediaSourceCtor = { isTypeSupported?: (mime: string) => boolean };
+type MseGlobal = typeof globalThis & {
+  MediaSource?: MediaSourceCtor;
+  ManagedMediaSource?: MediaSourceCtor;
+  WebKitMediaSource?: MediaSourceCtor;
+  SourceBuffer?: { prototype?: { appendBuffer?: unknown; remove?: unknown } };
+  WebKitSourceBuffer?: { prototype?: { appendBuffer?: unknown; remove?: unknown } };
+};
+
+let cachedHlsCtor: HlsCtor | null = null;
+let pendingHlsLoad: Promise<HlsCtor> | null = null;
+
+function loadHls(): Promise<HlsCtor> {
+  if (cachedHlsCtor) return Promise.resolve(cachedHlsCtor);
+  if (!pendingHlsLoad) {
+    pendingHlsLoad = import("hls.js").then(
+      (module) => {
+        const ctor = module.default;
+        cachedHlsCtor = ctor;
+        if (ctor.version) registerHlsVersion(ctor.version);
+        return ctor;
+      },
+      (error) => {
+        pendingHlsLoad = null;
+        throw error;
+      },
+    );
+  }
+  return pendingHlsLoad;
+}
+
+/** Synchronous MSE/MMS probe matching hls.js so native MP4 / iOS / Linux paths never load hls.js. */
+function canUseHlsJs(): boolean {
+  if (cachedHlsCtor) return cachedHlsCtor.isSupported();
+  if (typeof globalThis === "undefined") return false;
+  const g = globalThis as MseGlobal;
+  const mediaSource = g.ManagedMediaSource || g.MediaSource || g.WebKitMediaSource;
+  if (!mediaSource || typeof mediaSource.isTypeSupported !== "function") return false;
+  const sourceBuffer = g.SourceBuffer || g.WebKitSourceBuffer;
+  if (
+    sourceBuffer &&
+    (!sourceBuffer.prototype ||
+      typeof sourceBuffer.prototype.appendBuffer !== "function" ||
+      typeof sourceBuffer.prototype.remove !== "function")
+  ) {
+    return false;
+  }
+  return (
+    ["avc1.42E01E,mp4a.40.2", "av01.0.01M.08", "vp09.00.50.08"].some((codec) =>
+      mediaSource.isTypeSupported!(`video/mp4;codecs=${codec}`),
+    ) ||
+    ["mp4a.40.2", "fLaC"].some((codec) => mediaSource.isTypeSupported!(`audio/mp4;codecs=${codec}`))
+  );
+}
+
+/** Warm the lazy hls.js chunk in parallel with initial playback API resolution. */
+export function preloadHls(): void {
+  if (canUseHlsJs()) void loadHls().catch(() => {});
+}
 
 type SuperResolutionComponent = typeof import("./SuperResolutionCanvas")["default"];
 type PictureEnhancementComponent = typeof import("./PictureEnhancementCanvas")["default"];
@@ -40,12 +110,14 @@ export type VideoHandle = {
 
 type Props = {
   src: string;
+  preferDirect?: boolean;
   poster?: string;
   autoPlay?: boolean;
   active?: boolean;
   fadeIn?: boolean;
   videoElementRef?: MutableRefObject<HTMLVideoElement | null>;
   measurementKey?: string;
+  enhancementKey?: string;
   diagnosticContext?: Record<string, unknown>;
   muted?: boolean;
   loop?: boolean;
@@ -60,6 +132,21 @@ type Props = {
   balanceVolume?: boolean;
   /** Settings-driven skip mode: `"intro"` for single/final episodes, `"both"` when a next episode exists. */
   skipTiming?: "intro" | "both";
+  skipIntroSecs?: number;
+  skipOutroSecs?: number;
+  /** Scoped initial start position hint (history resume) to avoid fetching segment 0 on HLS. */
+  initialStartTime?: number;
+  initialStartKey?: string;
+  initialStartDuration?: number;
+  srTestOptions?: {
+    scale?: SuperResolutionTestScale;
+    detailGain?: SuperResolutionTestDetailGain;
+    portraitContrast?: SuperResolutionTestPortraitContrast;
+    deblock?: SuperResolutionTestDeblock;
+    grain?: SuperResolutionTestGrain;
+    faceMask?: SuperResolutionTestFaceMask;
+  };
+  onToast?: (msg: string, icon?: Toast["icon"], tag?: string) => void;
   onTime?: (t: number) => void;
   onDuration?: (d: number) => void;
   onSize?: (w: number, h: number, measurementKey: string) => boolean | void;
@@ -77,10 +164,17 @@ type Props = {
 
 /** 只负责「播」：hls.js + video 元素，控制条由外层渲染。 */
 const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
-  { src, poster, autoPlay = true, active = true, fadeIn = true, videoElementRef, measurementKey = src, diagnosticContext = {}, muted = false, loop = false, fit = "contain", volume = 1, rate = 1, ambientGlow = false, pictureEnhancement, balanceVolume = false, skipTiming,
-    onTime, onDuration, onSize, onPlay, onPlaying, onPause, onWaiting, onSeeked, onEnded, onError, onClearError, onClick, className = "" },
+  {
+    src, preferDirect = false, poster, autoPlay = true, active = true, fadeIn = true, videoElementRef,
+    measurementKey = src, enhancementKey, diagnosticContext = {}, muted = false, loop = false, fit = "contain",
+    volume = 1, rate = 1, ambientGlow = false, pictureEnhancement, balanceVolume = false,
+    skipTiming, skipIntroSecs = 0, skipOutroSecs = 0, initialStartTime, initialStartKey, initialStartDuration,
+    srTestOptions, onToast,
+    onTime, onDuration, onSize, onPlay, onPlaying, onPause, onWaiting, onSeeked, onEnded, onError, onClearError, onClick, className = "",
+  },
   ref,
 ) {
+  const effectiveVolume = isMobile ? 1 : volume;
   const videoRef = useRef<HTMLVideoElement>(null);
   const latestSource = useRef(src); latestSource.current = src;
   const attachedSource = useRef<string | null>(null);
@@ -90,6 +184,12 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const introHandledSrcRef = useRef("");
   const outroHandledSrcRef = useRef("");
   const resumingSrcRef = useRef(false);
+  const startPlanRef = useRef<{ src: string; kind: "proxy" | "history" | "intro" | "none"; target: number; fallbackApplied: boolean } | null>(null);
+  const initialStartRef = useRef({ time: initialStartTime, key: initialStartKey, duration: initialStartDuration });
+  initialStartRef.current = { time: initialStartTime, key: initialStartKey, duration: initialStartDuration };
+  const consumedStartKeyRef = useRef("");
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
   const reportedSizeRef = useRef({ key: "", w: 0, h: 0 });
   const measurementRef = useRef({ key: measurementKey, onSize });
   measurementRef.current = { key: measurementKey, onSize };
@@ -108,18 +208,18 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const suspendedRef = useRef(suspended);
   suspendedRef.current = suspended;
 
-  const store = useStore();
   const skipPrefsRef = useRef<{ intro: number; outro: number; mode?: "intro" | "both" }>({ intro: 0, outro: 0, mode: skipTiming });
-  skipPrefsRef.current = { intro: store?.skipIntroSecs ?? 0, outro: store?.skipOutroSecs ?? 0, mode: skipTiming };
+  skipPrefsRef.current = { intro: skipIntroSecs, outro: skipOutroSecs, mode: skipTiming };
   const querySuperResolution = superResolutionRequested();
-  const enhanceEnabled = pictureEnhancement?.enabled ?? (store?.enhanceMode === "detail");
-  const enhanceStrength = pictureEnhancement?.strength ?? store?.enhanceStrength ?? "standard";
-  const enhancementSession = useRef<PictureEnhancementSession>({ key: measurementKey, enabled: enhanceEnabled, bypass: false });
-  if (enhancementSession.current.key !== measurementKey || enhancementSession.current.enabled !== enhanceEnabled) {
-    enhancementSession.current = { key: measurementKey, enabled: enhanceEnabled, bypass: false };
+  const enhanceEnabled = pictureEnhancement?.enabled ?? false;
+  const enhanceStrength: EnhanceStrength = pictureEnhancement?.strength ?? "standard";
+  const effectiveEnhancementKey = enhancementKey ?? measurementKey;
+  const enhancementSession = useRef<PictureEnhancementSession>({ key: effectiveEnhancementKey, enabled: enhanceEnabled, bypass: false });
+  if (enhancementSession.current.key !== effectiveEnhancementKey || enhancementSession.current.enabled !== enhanceEnabled) {
+    enhancementSession.current = { key: effectiveEnhancementKey, enabled: enhanceEnabled, bypass: false };
   }
-  // WebKitGTK's hardware-decoded surfaces are unsafe to sample on affected drivers.
-  const showEnhancement = enhanceEnabled && !querySuperResolution && !isLinuxWebKit;
+  // WebKit hosts (Linux WebKitGTK, iOS/macOS WKWebView) have hardware <video>-to-WebGL texture sampling/sync limitations.
+  const showEnhancement = enhanceEnabled && !querySuperResolution && isPictureEnhanceSupported();
   const [PictureEnhancementCanvas, setPictureEnhancementCanvas] = useState<PictureEnhancementComponent | null>(null);
   useEffect(() => {
     if (!active || !showEnhancement || PictureEnhancementCanvas) return;
@@ -130,12 +230,12 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     return () => { cancelled = true; };
   }, [active, showEnhancement, PictureEnhancementCanvas]);
 
-  const srTestScale = store?.srTestScale ?? "auto";
-  const srTestDetailGain = store?.srTestDetailGain ?? 1;
-  const srTestPortraitContrast = store?.srTestPortraitContrast ?? 0;
-  const srTestDeblock = store?.srTestDeblock ?? 0;
-  const srTestGrain = store?.srTestGrain ?? 0;
-  const srTestFaceMask = store?.srTestFaceMask ?? 0;
+  const srTestScale = srTestOptions?.scale ?? "auto";
+  const srTestDetailGain = srTestOptions?.detailGain ?? 1;
+  const srTestPortraitContrast = srTestOptions?.portraitContrast ?? 0;
+  const srTestDeblock = srTestOptions?.deblock ?? 0;
+  const srTestGrain = srTestOptions?.grain ?? 0;
+  const srTestFaceMask = srTestOptions?.faceMask ?? 0;
   const activeSuperResolutionVariant: SuperResolutionVariant = superResolutionVariant();
   const [SuperResolutionCanvas, setSuperResolutionCanvas] = useState<SuperResolutionComponent | null>(null);
   useEffect(() => {
@@ -221,7 +321,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     trace,
     rate: (r: number) => { const v = videoRef.current; if (v) v.playbackRate = r; },
     mute: (m: boolean) => { const v = videoRef.current; if (v) v.muted = m; },
-    volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = vol; },
+    volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = isMobile ? 1 : vol; },
     isActive: () => activity.isActive(),
     isPlayWanted: () => activity.isPlayWanted(),
   }), []);
@@ -235,7 +335,18 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !src || suspended) return;
+    return () => disposeBalanceVolume(video);
+  }, []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || suspended) return;
+    if (!src) {
+      video.pause();
+      setReady(false);
+      setOutroCountdown(null);
+      return;
+    }
     onClearError?.();
     attachedSource.current = null;
     setReady(false);
@@ -245,27 +356,74 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     outroHandledSrcRef.current = "";
     setOutroCountdown(null);
     const resume = proxyRecovery.resume();
-    resumingSrcRef.current = Boolean(resume && resume.time > 0);
+    const init = initialStartRef.current;
+    const hasInitialHistory = Boolean(
+      !resume
+      && init.time
+      && init.time > 1
+      && (!init.key || consumedStartKeyRef.current !== init.key)
+      && (!init.duration || init.time < init.duration - 3),
+    );
+    const skipPrefs = skipPrefsRef.current;
+    const minIntroDur = skipPrefs.intro + (skipPrefs.mode === "both" ? skipPrefs.outro : 0) + 15;
+    const hasInitialIntro = Boolean(
+      !resume
+      && !hasInitialHistory
+      && skipPrefs.mode
+      && skipPrefs.intro > 0
+      && (!init.duration || init.duration > minIntroDur),
+    );
+    let startKind: "proxy" | "history" | "intro" | "none" = "none";
+    let startPos = -1;
+    if (resume && resume.time > 0) {
+      startKind = "proxy";
+      startPos = resume.time;
+    } else if (hasInitialHistory && init.time) {
+      startKind = "history";
+      startPos = init.duration && init.duration > 0 ? Math.min(init.duration - 0.15, init.time) : init.time;
+      if (init.key) consumedStartKeyRef.current = init.key;
+    } else if (hasInitialIntro) {
+      startKind = "intro";
+      startPos = skipPrefs.intro;
+    }
+    startPlanRef.current = { src, kind: startKind, target: startPos, fallbackApplied: false };
+    resumingSrcRef.current = startKind === "proxy" || startKind === "history";
     const onVideoResize = () => reportSize(video);
     video.addEventListener("resize", onVideoResize);
     if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
 
-    const source = playbackSource(src, Hls.isSupported());
+    let disposed = false;
+    const source = playbackSource(src, canUseHlsJs(), preferDirect);
     let disconnectNative: (() => void) | undefined;
-    trace("source.load", { engine: source.engine, auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
 
     /* 换源时先把音量/倍速套回去：hls 重新 attach 后浏览器会把它们重置成默认值 */
     const applySettings = () => {
       const v = videoRef.current;
       if (!v) return;
-      v.volume = volume;
+      v.volume = effectiveVolume;
       v.muted = muted;
       v.playbackRate = rate;
     };
     applySettings();
     attachedSource.current = src;
 
-    if (source.engine === "hls.js") {
+    const attachNative = () => {
+      if (disposed || latestSource.current !== src || videoRef.current !== video) return;
+      trace("source.load", { engine: "native", auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
+      disconnectNative = connectNativeMedia(video, { ...source, engine: "native" }, {
+        isCurrent: () => !disposed && latestSource.current === src && videoRef.current === video,
+        onReady: () => { if (activity.isPlayWanted() && !resume) activity.play("native_autoplay", true); },
+        onError: message => { trace("source.transport_error"); onError?.(message); },
+      });
+    };
+
+    const attachHls = (Hls: HlsCtor) => {
+      if (disposed || latestSource.current !== src || videoRef.current !== video) return;
+      if (!Hls.isSupported()) {
+        attachNative();
+        return;
+      }
+      trace("source.load", { engine: "hls.js", auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
       const hls = new Hls({
         // 禁用从插播/内容引导 JSON 派生直连 URL 的可选功能。
         interstitialsController: undefined,
@@ -275,20 +433,21 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         enableWorker: platform !== "ios",
         // Prefer standard MSE on macOS; hls.js handles MMS-only fallback and seek recovery.
         preferManagedMediaSource: false,
+        lowLatencyMode: false,
         autoStartLoad: false,
         startFragPrefetch: true,
         capLevelToPlayerSize: true,
-        startPosition: resume?.time ?? -1,
-        maxBufferLength: isMobile ? 18 : 28,
-        maxMaxBufferLength: isMobile ? 32 : 55,
-        backBufferLength: isMobile ? 12 : 24,
+        startPosition: startPos,
+        ...(IS_LOW_MEM_TV
+          ? { maxBufferSize: 20_000_000, maxBufferLength: 12, maxMaxBufferLength: 20, backBufferLength: 6 }
+          : { maxBufferLength: isMobile ? 18 : 28, maxMaxBufferLength: isMobile ? 32 : 55, backBufferLength: isMobile ? 12 : 24 }),
         maxBufferHole: 0.5,
         nudgeOffset: 0.25,
         nudgeMaxRetry: 6,
         manifestLoadingTimeOut: 24000,
         manifestLoadingMaxRetry: 0,
         fragLoadingTimeOut: 25000,
-        fragLoadingMaxRetry: 6,
+        fragLoadingMaxRetry: 3,
         fragLoadingRetryDelay: 400,
       });
       hlsRef.current = hls;
@@ -312,23 +471,64 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       hls.loadSource(source.url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (activity.isActive()) hls.startLoad(resume?.time ?? -1);
+        // Resolve startPosition before startLoad without waiting for LEVEL_LOADED
+        // (multi-variant master playlists never emit LEVEL_LOADED until startLoad runs).
+        if (activity.isActive()) hls.startLoad(startPos);
         if (autoPlay && !resume) activity.play("manifest_autoplay", true);
+      });
+      hls.on(Hls.Events.LEVEL_LOADED, (_e, data) => {
+        const plan = startPlanRef.current;
+        if (!plan || plan.src !== src || plan.fallbackApplied || plan.kind === "none" || plan.kind === "proxy") return;
+        const d = data.details?.totalduration;
+        if (data.details?.live || !d || !Number.isFinite(d) || d <= 0) return;
+        if (plan.kind === "history") {
+          if (plan.target >= d - 3) {
+            plan.fallbackApplied = true;
+            plan.kind = "none";
+            resumingSrcRef.current = false;
+            hls.config.startPosition = 0;
+            if (activity.isActive()) hls.startLoad(0);
+            if (video.currentTime > 1) { try { video.currentTime = 0; } catch { /* ignore */ } }
+          } else if (plan.target > d - 0.15) {
+            const clamped = Math.max(0, d - 0.15);
+            plan.target = clamped;
+            hls.config.startPosition = clamped;
+            if (activity.isActive()) hls.startLoad(clamped);
+          }
+        } else if (plan.kind === "intro") {
+          const prefs = skipPrefsRef.current;
+          const minDur = prefs.intro + (prefs.mode === "both" ? prefs.outro : 0) + 15;
+          if (d <= minDur) {
+            plan.fallbackApplied = true;
+            plan.kind = "none";
+            introHandledSrcRef.current = src;
+            hls.config.startPosition = 0;
+            if (activity.isActive()) hls.startLoad(0);
+            if (video.currentTime > 1) { try { video.currentTime = 0; } catch { /* ignore */ } }
+          }
+        }
       });
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         recovery.buffered();
         onClearError?.();
       });
       hls.on(Hls.Events.ERROR, (_e, data) => recovery.error(data));
+    };
+
+    if (source.engine === "hls.js") {
+      if (cachedHlsCtor) {
+        attachHls(cachedHlsCtor);
+      } else {
+        void loadHls().then(attachHls, () => {
+          if (!disposed) onError?.(tr("player.videoFailedToLoadPleaseRetry"));
+        });
+      }
     } else {
-      disconnectNative = connectNativeMedia(video, source, {
-        isCurrent: () => latestSource.current === src && videoRef.current === video,
-        onReady: () => { if (activity.isPlayWanted() && !resume) activity.play("native_autoplay", true); },
-        onError: message => { trace("source.transport_error"); onError?.(message); },
-      });
+      attachNative();
     }
 
     return () => {
+      disposed = true;
       const releasingCovered = suspendedRef.current && latestSource.current === src;
       if (releasingCovered) proxyRecovery.stash("page_covered");
       attachedSource.current = null;
@@ -345,7 +545,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src, proxyRecovery.revision, suspended]);
+  }, [src, preferDirect, proxyRecovery.revision, suspended]);
 
   useLayoutEffect(() => { recoveryRef.current?.activityChanged(); }, [activity.active]);
 
@@ -356,11 +556,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   }, []);
 
   useEffect(() => { if (videoRef.current) videoRef.current.muted = muted; }, [muted]);
-  useEffect(() => { if (videoRef.current) videoRef.current.volume = volume; }, [volume]);
+  useEffect(() => { if (videoRef.current) videoRef.current.volume = effectiveVolume; }, [effectiveVolume]);
   useEffect(() => { if (videoRef.current) videoRef.current.playbackRate = rate; }, [rate]);
 
   const reapply = (v: HTMLVideoElement) => {
-    v.volume = volume;
+    v.volume = effectiveVolume;
     v.muted = muted;
     v.playbackRate = rate;
   };
@@ -378,14 +578,33 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     if (!d || !Number.isFinite(d)) return;
     const minDur = intro + (mode === "both" ? outro : 0) + 15;
     introHandledSrcRef.current = latestSource.current;
-    if (d <= minDur || v.currentTime >= intro - 0.5) return;
+    const plan = startPlanRef.current;
+    if (d <= minDur) {
+      if (plan && plan.src === latestSource.current && plan.kind === "intro" && !plan.fallbackApplied && v.currentTime > 1) {
+        plan.fallbackApplied = true;
+        if (hlsRef.current) {
+          hlsRef.current.config.startPosition = 0;
+          try { hlsRef.current.startLoad(0); } catch { /* ignore */ }
+        }
+        try { v.currentTime = 0; onTime?.(0); } catch { /* ignore */ }
+      }
+      return;
+    }
     const target = Math.min(d - 0.15, intro);
+    if (v.currentTime >= intro - 0.5) {
+      if (plan && plan.src === latestSource.current && plan.kind === "intro") {
+        onTime?.(v.currentTime);
+        trace("skip.intro", { target, prestarted: true });
+        onToastRef.current?.(tr("player.skippedIntroS", intro), "info", "playback-skip");
+      }
+      return;
+    }
     if (hlsRef.current) { try { hlsRef.current.startLoad(target); } catch { /* ignore */ } }
     try {
       v.currentTime = target;
       onTime?.(target);
       trace("skip.intro", { target });
-      store?.toast(tr("已跳过片头（{0}秒）", intro), "info", "playback-skip");
+      onToastRef.current?.(tr("player.skippedIntroS", intro), "info", "playback-skip");
     } catch { /* ignore */ }
   };
 
@@ -395,7 +614,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     if (!v || v.paused || !activity.isActive() || nearEndFiredRef.current) return;
     nearEndFiredRef.current = true;
     trace("skip.outro", { time: v.currentTime, duration: v.duration, outro: skipPrefsRef.current.outro, immediate });
-    store?.toast(tr("已跳过片尾，即将播放下一集"), "info", "playback-skip");
+    onToastRef.current?.(tr("player.skippedOutroPlayingNextEpisode"), "info", "playback-skip");
     onEnded?.();
   };
 
@@ -412,16 +631,16 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     return () => window.clearTimeout(timer);
   }, [outroCountdown, active]);
 
-  const showAmbientGlow = ambientGlow && isAmbientGlowSupported();
+  const showAmbientGlow = ambientGlow && fit !== "cover" && isAmbientGlowSupported();
   const outroPortalHost = outroCountdown !== null && outroCountdown > 0 && active
     ? (hostRef.current?.closest(".player-root") as HTMLElement | null)
     : null;
 
   return (
-    <div ref={hostRef} className="relative isolate h-full w-full">
+    <div ref={hostRef} className="relative isolate h-full w-full" style={{ position: "relative", isolation: "isolate", width: "100%", height: "100%", zIndex: 0 }}>
       {showAmbientGlow && active && <AmbientGlow videoRef={videoRef} active={active} />}
       {PictureEnhancementCanvas && showEnhancement && active && !suspended && (
-        <PictureEnhancementCanvas key={measurementKey} videoRef={videoRef} fit={fit} strength={enhanceStrength}
+        <PictureEnhancementCanvas key={effectiveEnhancementKey} videoRef={videoRef} fit={fit} strength={enhanceStrength}
           session={enhancementSession.current} onStatus={data => trace("picture_enhancement.mode", data)} />
       )}
       {SuperResolutionCanvas && querySuperResolution && active && (
@@ -437,12 +656,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         }}
         poster={poster}
         playsInline
+        crossOrigin={isLinuxWebKit ? undefined : "anonymous"}
         preload={active ? "auto" : "metadata"}
         muted={muted}
         loop={loop}
         onClick={onClick}
         className={`relative z-[1] w-full h-full ${showAmbientGlow ? "bg-transparent" : "bg-black"} ${fit === "cover" ? "object-cover" : "object-contain"} ${className}`}
-        style={fadeIn ? { opacity: ready ? 1 : 0, transition: "opacity .35s" } : undefined}
+        style={{ zIndex: 1, ...(fadeIn ? { opacity: ready ? 1 : 0, transition: "opacity .35s" } : undefined) }}
         onLoadedData={(e) => {
           const v = e.target as HTMLVideoElement;
           setReady(true);
@@ -504,20 +724,20 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
             boxShadow: "inset 0 0 0 1px rgba(255,255,255,.16), 0 6px 20px rgba(0,0,0,.45)",
           }}
         >
-          <span className="tabular-nums font-medium">{tr("{0} 秒后跳过片尾", outroCountdown)}</span>
+          <span className="tabular-nums font-medium">{tr("player.skippingOutroInS", outroCountdown)}</span>
           <button
             type="button"
             onClick={() => setOutroCountdown(null)}
             className="px-2 py-0.5 rounded-full text-[11.5px] text-white/85 hover:text-white bg-white/12 pressable"
           >
-            {tr("取消")}
+            {tr("common.cancel")}
           </button>
           <button
             type="button"
             onClick={() => finishOutroSkip(true)}
             className="px-2 py-0.5 rounded-full text-[11.5px] font-semibold text-white bg-primary/85 hover:bg-primary pressable"
           >
-            {tr("立即下一集")}
+            {tr("player.nextNow")}
           </button>
         </div>,
         outroPortalHost,

@@ -4,6 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -12,7 +13,7 @@ await mkdir(output, { recursive: true });
 const report = { transport: "local browser fixture; Tauri IPC mocked", passed: [], external: [] };
 let vite, browser, page;
 try {
-  vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  vite = await createServer({ root, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false } });
   await vite.listen();
   const origin = vite.resolvedUrls.local[0];
   browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE || undefined });
@@ -50,7 +51,9 @@ try {
   await page.waitForFunction(() => window.apiLoadingFixture.history.length === 4);
   await complete("api_category", "channel-a", "item");
   await visible(page.getByText("已加载channel-a", { exact: true }));
-  await visible(page.getByRole("region", { name: "热播频道", exact: true }).getByText("加载中…", { exact: true }));
+  const hotLoading = page.getByRole("region", { name: "热播频道", exact: true }).getByRole("status", { name: "加载中", exact: true });
+  await visible(hotLoading);
+  assert.equal(await hotLoading.getAttribute("aria-busy"), "true", "Pending channel must show a busy loading skeleton");
   await complete("api_category", "channel-c", "empty");
   await visible(page.getByRole("region", { name: "专题频道", exact: true }).getByText("暂无内容", { exact: true }));
   await complete("api_post_category", "post-channel", "item");

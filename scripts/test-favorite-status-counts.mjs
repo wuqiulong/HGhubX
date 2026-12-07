@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "./fixtures/vite-port.mjs";
 import { chromium } from "playwright-core";
 import { installFixture } from "./fixtures/app-ui.mjs";
 
@@ -19,7 +20,7 @@ const rows = [
 }));
 let vite, browser;
 try {
-  vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  vite = await createServer({ root, server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false } });
   await vite.listen();
   const origin = vite.resolvedUrls.local[0];
   let executablePath = process.env.BROWSER_EXECUTABLE;
@@ -136,8 +137,9 @@ try {
 
   // Re-tapping 我的 resets content type and both filters.
   await resetAll();
-  await page.getByRole("button", { name: /帖子/ }).click();
-  await page.getByRole("button", { name: /视频/ }).click();
+  const contentTypeGroup = page.getByRole("group", { name: "收藏内容类型" });
+  await contentTypeGroup.getByRole("button", { name: /帖子/ }).click();
+  await contentTypeGroup.getByRole("button", { name: /视频/ }).click();
   await waitCards(6);
   assert.equal(await filterButton.count(), 1);
 

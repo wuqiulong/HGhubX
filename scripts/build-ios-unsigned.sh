@@ -13,7 +13,8 @@ mkdir -p artifacts
 rm -f "$ADDR_FILE"
 
 # init writes Tauri template icons; generate square opaque artwork and replace it
-# before either build starts. The later beforeBuildCommand repeats this idempotently.
+# before either build starts. Pass HGHUBX_SKIP_IOS_ICONS=1 to tauri ios build below
+# so beforeBuildCommand does not regenerate/resync icons a second time.
 node scripts/generate-ios-icons.mjs
 node scripts/sync-ios-icons.mjs --required
 # 启动屏背景色与 launch.css 对齐，消除原生启动屏 -> WebView 的闪烁
@@ -28,7 +29,7 @@ done
 
 # Tauri 没有 ios --no-sign。让它的 release options server 一直活着，
 # 否则 Xcode 的 Build Rust Code 阶段连不上它会直接 panic。
-pnpm tauri ios build --open --ci --features custom-protocol >"$LOG" 2>&1 &
+HGHUBX_SKIP_IOS_ICONS=1 pnpm tauri ios build --open --ci --features custom-protocol >"$LOG" 2>&1 &
 SESSION_PID=$!
 cleanup() {
   kill "$SESSION_PID" 2>/dev/null || true
@@ -97,7 +98,7 @@ otool -l "$APP/$EXECUTABLE" | grep -q "LC_CODE_SIGNATURE"
 # release 产物 + Xcode 用的是 release 配置。
 strings "$APP/$EXECUTABLE" > "$ROOT/ios-binary-strings.txt"
 if grep -F "localhost:1420" "$ROOT/ios-binary-strings.txt" >/dev/null; then
-  echo "warn: binary embeds devUrl string (normal for Tauri release builds)"
+  echo "info: binary embeds devUrl string (normal for Tauri release builds)"
 fi
 
 PACKAGE_DIR=$(mktemp -d)

@@ -3,8 +3,23 @@ import { tracePlayback } from "../diagnostics/playbackDiagnostics";
 import type {
   AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
 } from "./types";
+import type {
+  LanConnectResult,
+  LanDeviceConfig,
+  LanDeviceKind,
+  LanDiscoveredPeer,
+  LanEdition,
+  LanHandoffPayload,
+  LanHandoffResult,
+  LanPairedPeerSummary,
+  LanPeerCatalog,
+  LanSessionInfo,
+  LanSourceTransferReport,
+  LanSyncPayload,
+  LanSyncStateResult,
+} from "../lan/types";
 import { tr } from "../i18n";
-import { classifyApiError } from "./errorFormat";
+import { classifyApiError, type ApiCallError, type ClassifiedApiError } from "./errorFormat";
 
 /* ── 运行环境 ───────────────────────────────────────────── */
 
@@ -26,6 +41,11 @@ export const isHarmony = /OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
 export const isLinux = !isAndroid && !isIos && !isMacos && !isHarmony && /Linux|X11/i.test(ua);
 /** Linux 桌面 WebKitGTK 宿主（区别于 Linux 下的 Chromium 自动化测试环境）。 */
 export const isLinuxWebKit = isLinux && !/Chrome|Chromium|Edg\//i.test(ua);
+/** macOS 桌面 WKWebView / Safari 宿主（区别于 macOS 下的 Chromium 自动化测试环境）。 */
+export const isMacosWebKit = isMacos && !/Chrome|Chromium|Edg\//i.test(ua);
+/** 画面增强在 WebKit 宿主（Linux WebKitGTK、iOS/iPadOS WKWebView、macOS WKWebView）禁用：
+ *  WebKit 硬件解码 `<video>` 表面向 WebGL 纹理采样与帧同步存在底层限制，隐藏开关并跳过画布渲染（保留既有本地偏好不删）。 */
+export function isPictureEnhanceSupported(): boolean { return !isLinuxWebKit && !isIos && !isMacosWebKit; }
 export const platform: "android" | "ios" | "windows" | "macos" | "linux" | "harmony" =
   isAndroid ? "android" : isIos ? "ios" : isHarmony ? "harmony" : isMacos ? "macos" : isLinux ? "linux" : "windows";
 /** WebView 内核版本：能不能走 MSE、能解哪些封装，是「无法播放」的首要判据。
@@ -89,6 +109,14 @@ const notifyNet = (r: Parameters<NetObserver>[0]) => {
   try { netObserver?.(r); } catch { /* 观察者不能影响请求本身 */ }
 };
 
+function makeApiError(classified: ClassifiedApiError): ApiCallError {
+  const err = new Error(classified.message) as ApiCallError;
+  err.code = classified.code;
+  err.reasonCode = classified.reasonCode;
+  err.networkish = classified.networkish;
+  return err;
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const once = () => invoke(cmd, args) as Promise<T>;
   try {
@@ -103,23 +131,23 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     notifyNet({ ok: false, cmd, msg: first.message, networkish: first.networkish || first.status === "403" });
     // 线路可能正被自动切走：给切换留一点时间，只读请求重试一次，用户就不用看见这条错误
     if (first.networkish && READ_ONLY.has(cmd)) {
-      logLine(`[api] ${cmd} [${first.code}] 链路异常，1.2s 后重试一次`);
+      logLine(`[api] ${cmd} [${first.code}] transient network error, retrying once in 1.2s`);
       tracePlayback("api.retry", { cmd, code: first.code, err: first.logSummary });
       await new Promise((r) => setTimeout(r, 1200));
       try {
         const r = await once();
-        logLine(`[api] ${cmd} 重试成功`);
+        logLine(`[api] ${cmd} retry succeeded`);
         tracePlayback("api.retry_ok", { cmd });
         notifyNet({ ok: true, cmd });
         return r;
       } catch (e2) {
         const second = classifyApiError(e2 ?? e);
-        logLine(`[api] ${cmd} [${second.code}] 重试仍失败 → ${typeof e2 === "string" ? e2 : second.logSummary}`);
+        logLine(`[api] ${cmd} [${second.code}] retry failed → ${typeof e2 === "string" ? e2 : second.logSummary}`);
         tracePlayback("api.retry_failed", { cmd, code: second.code, err: second.logSummary, status: second.status });
-        throw new Error(second.message);
+        throw makeApiError(second);
       }
     }
-    throw new Error(first.message);
+    throw makeApiError(first);
   }
 }
 
@@ -159,10 +187,42 @@ export const api = {
       pending_migration_identity?: { origin: string; user_id: number } | null;
     }>("app_boot"),
   securitySet: (strict: boolean) => call<boolean>("security_set", { strict }),
-  login: (username: string, password: string, reauth?: AccountIdentity & { credentialOrigin: string }) =>
-    call<AccountSnapshot>("api_login", { username, password, ...reauth }),
-  register: (username: string, password: string, email = "") =>
-    call<AccountSnapshot>("api_register", { username, password, email }),
+  login: (
+    username: string,
+    password: string,
+    reauth?: AccountIdentity & { credentialOrigin: string },
+    extra?: AuthSubmitExtra,
+  ) =>
+    call<AccountSnapshot>("api_login", {
+      username,
+      password,
+      ...reauth,
+      ...(extra?.fields ? { fields: extra.fields } : {}),
+      ...(extra?.challenges && Object.keys(extra.challenges).length ? { challenges: extra.challenges } : {}),
+    }),
+  register: (username: string, password: string, email = "", extra?: AuthSubmitExtra) =>
+    call<AccountSnapshot>("api_register", {
+      username,
+      password,
+      email,
+      ...(extra?.fields ? { fields: extra.fields } : {}),
+      ...(extra?.challenges && Object.keys(extra.challenges).length ? { challenges: extra.challenges } : {}),
+    }),
+  authSendCode: (input: AuthSendCodeInput) =>
+    call<AuthSendCodeResult>("api_auth_send_code", {
+      mode: input.mode,
+      field: input.field,
+      target: input.target,
+      ...(input.purpose ? { purpose: input.purpose } : {}),
+      ...(input.fields ? { fields: input.fields } : {}),
+      ...(input.challenges && Object.keys(input.challenges).length ? { challenges: input.challenges } : {}),
+    }),
+  authCaptcha: (input: AuthCaptchaInput) =>
+    call<AuthCaptchaResult>("api_auth_captcha", {
+      mode: input.mode,
+      field: input.field,
+      ...(input.purpose ? { purpose: input.purpose } : {}),
+    }),
   logout: (identity?: AccountIdentity) => call<{ ok: boolean }>("api_logout", identity ? { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin } : {}),
   me: (identity?: AccountIdentity) => call<AccountSnapshot>("api_me", identity ? { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin } : {}),
   accountHistory: (identity: AccountIdentity, page = 1, size = 50) => call<AccountHistoryPage>("api_account_history", { expectedUserId: identity.expectedUserId, expectedOrigin: identity.expectedOrigin, page, size }),
@@ -308,6 +368,100 @@ export const api = {
   tvPeerSync: (pairId: string, ipOverride?: string | null, portOverride?: number | null, includeSource = true, sync?: TvSyncData | null) =>
     call<TvBidirectionalSyncResult>("tv_peer_sync", { pairId, ipOverride: ipOverride ?? null, portOverride: portOverride ?? null, includeSource, sync: sync ?? null }),
 
+  /* 局域网互联 v2（跨端对称发现、加密握手、多源传输、分源片库同步与跨屏接力） */
+  lanSessionStart: (opts: {
+    deviceName?: string | null;
+    deviceKind: LanDeviceKind;
+    edition: LanEdition;
+    appVersion?: string;
+    discoverable: boolean;
+    allowBackground?: boolean | null;
+  }) =>
+    call<LanSessionInfo>("lan_session_start", {
+      deviceName: opts.deviceName ?? null,
+      deviceKind: opts.deviceKind,
+      edition: opts.edition,
+      appVersion: opts.appVersion ?? APP_VERSION,
+      discoverable: opts.discoverable,
+      allowBackground: opts.allowBackground ?? null,
+    }),
+  lanSessionStop: (opts?: { keepBackground?: boolean | null } | boolean) =>
+    call<void>("lan_session_stop", {
+      keepBackground: typeof opts === "boolean" ? opts : opts?.keepBackground ?? null,
+    }),
+  lanSessionUpdateConfig: (opts: { deviceName?: string | null; allowBackground?: boolean | null }) =>
+    call<LanDeviceConfig>("lan_session_update_config", {
+      deviceName: opts.deviceName ?? null,
+      allowBackground: opts.allowBackground ?? null,
+    }),
+  lanGetConfig: () => call<LanDeviceConfig>("lan_get_config"),
+  lanDiscoverRefresh: () => call<LanDiscoveredPeer[]>("lan_discover_refresh"),
+  lanConnect: (opts: {
+    ip: string;
+    port: number;
+    deviceId?: string | null;
+    pairId?: string | null;
+    code?: string | null;
+    token?: string | null;
+    wantRemember?: boolean;
+  }) =>
+    call<LanConnectResult>("lan_connect", {
+      ip: opts.ip,
+      port: opts.port,
+      deviceId: opts.deviceId ?? null,
+      pairId: opts.pairId ?? null,
+      code: opts.code ?? null,
+      token: opts.token ?? null,
+      wantRemember: opts.wantRemember ?? true,
+    }),
+  lanConnectCancel: (reqId: string) => call<void>("lan_connect_cancel", { reqId }),
+  lanRespondRequest: (reqId: string, accept: boolean, remember = true) =>
+    call<void>("lan_respond_request", { reqId, accept, remember }),
+  lanDisconnect: (sessionId: string) => call<void>("lan_disconnect", { sessionId }),
+  lanFetchPeerCatalog: (sessionId: string) =>
+    call<LanPeerCatalog>("lan_fetch_peer_catalog", { sessionId }),
+  lanPushSources: (
+    sessionId: string,
+    sourceIds: string[],
+    opts?: { overwriteConflicts?: boolean | null; activateFirstIfNone?: boolean | null },
+  ) =>
+    call<LanSourceTransferReport>("lan_push_sources", {
+      sessionId,
+      sourceIds,
+      overwriteConflicts: opts?.overwriteConflicts ?? null,
+      activateFirstIfNone: opts?.activateFirstIfNone ?? null,
+    }),
+  lanPullSources: (
+    sessionId: string,
+    sourceIds: string[],
+    opts?: { overwriteConflicts?: boolean | null },
+  ) =>
+    call<LanSourceTransferReport>("lan_pull_sources", {
+      sessionId,
+      sourceIds,
+      overwriteConflicts: opts?.overwriteConflicts ?? null,
+    }),
+  lanSyncState: (sessionId: string, payload: LanSyncPayload) =>
+    call<LanSyncStateResult>("lan_sync_state", { sessionId, payload }),
+  lanUpdateLocalSnapshot: (snapshot: LanSyncPayload) =>
+    call<void>("lan_update_local_snapshot", { snapshot }),
+  lanSendHandoff: (opts: {
+    sessionId?: string | null;
+    pairId?: string | null;
+    ip?: string | null;
+    port?: number | null;
+    payload: LanHandoffPayload;
+  }) =>
+    call<LanHandoffResult>("lan_send_handoff", {
+      sessionId: opts.sessionId ?? null,
+      pairId: opts.pairId ?? null,
+      ip: opts.ip ?? null,
+      port: opts.port ?? null,
+      payload: opts.payload,
+    }),
+  lanListPeers: () => call<LanPairedPeerSummary[]>("lan_list_peers"),
+  lanUnpairPeer: (pairId: string) => call<void>("lan_unpair_peer", { pairId }),
+
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: (opts?: { edition?: "tv"; currentVersion?: string }) =>
     call<UpdateInfo>("check_update", opts),
@@ -320,6 +474,15 @@ export const api = {
     invoke<{ ok: boolean; restartRequired: boolean }>("install_desktop_update", { expectedTag, attemptId, onProgress }),
   cancelDesktopUpdate: (attemptId: number) => invoke<boolean>("cancel_desktop_update", { attemptId }),
   openUrl: (url: string) => call<void>("open_url", { url }),
+
+  /* 官方语言包：仅拉取官方 Release 目录与下载校验，不开放任意第三方 URL / 文件导入 */
+  i18nFetchRegistry: (forceRefresh = false) =>
+    call<I18nRegistrySnapshot>("i18n_fetch_registry", { forceRefresh }),
+  i18nDownloadPack: (locale: string) =>
+    call<I18nInstalledPack>("i18n_download_pack", { locale }),
+  i18nListInstalled: () => call<I18nInstalledPack[]>("i18n_list_installed"),
+  i18nReadPack: (locale: string) => call<I18nLoadedPack>("i18n_read_pack", { locale }),
+  i18nRemovePack: (locale: string) => call<I18nInstalledPack[]>("i18n_remove_pack", { locale }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
@@ -451,6 +614,110 @@ export type SourceLinksConfig = {
   videoIdPathPattern?: string;
 };
 
+export type AuthFieldType = "text" | "email" | "tel" | "password" | "code" | "captcha" | "turnstile";
+
+export type SourceAuthField = {
+  name: string;
+  type: AuthFieldType;
+  label: string;
+  placeholder?: string;
+  hint?: string;
+  required?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  autoComplete?: string;
+  confirmOf?: string;
+  targetField?: string;
+  purpose?: string;
+  sendLabel?: string;
+  cooldownSecs?: number;
+  siteKey?: string;
+  action?: string;
+};
+
+export type SourceAuthFormConfig = {
+  enabled?: boolean;
+  fields?: SourceAuthField[];
+  submitLabel?: string;
+  notice?: string;
+};
+
+export type SourceAccountFeatures = {
+  favorites?: boolean;
+  history?: boolean;
+  following?: boolean;
+  profile?: boolean;
+};
+
+export type SourceAccountConfig = {
+  login?: SourceAuthFormConfig;
+  register?: SourceAuthFormConfig;
+  features?: SourceAccountFeatures;
+};
+
+export type ResolvedAccountFeatures = {
+  favorites: boolean;
+  history: boolean;
+  following: boolean;
+  profile: boolean;
+};
+
+export type AuthSubmitExtra = {
+  fields?: Record<string, string>;
+  challenges?: Record<string, string>;
+};
+
+export type AuthSendCodeInput = {
+  mode: "login" | "register";
+  field: string;
+  target: string;
+  purpose?: string;
+  fields?: Record<string, string>;
+  challenges?: Record<string, string>;
+};
+
+export type AuthSendCodeResult = {
+  ok: boolean;
+  cooldownSecs: number;
+  message?: string;
+};
+
+export type AuthCaptchaInput = {
+  mode: "login" | "register";
+  field: string;
+  purpose?: string;
+};
+
+export type AuthCaptchaResult = {
+  challengeId?: string;
+  image: string;
+  expiresInSecs?: number;
+};
+
+export const DEFAULT_ACCOUNT_FEATURES: ResolvedAccountFeatures = {
+  favorites: true,
+  history: true,
+  following: true,
+  profile: true,
+};
+
+export function resolveAccountFeatures(source: InstalledSourceSummary | null): ResolvedAccountFeatures {
+  const f = source?.account?.features;
+  if (!f) return DEFAULT_ACCOUNT_FEATURES;
+  return {
+    favorites: f.favorites !== false,
+    history: f.history !== false,
+    following: f.following !== false,
+    profile: f.profile !== false,
+  };
+}
+
+export function canSilentReloginForSource(source: InstalledSourceSummary | null): boolean {
+  const fields = source?.account?.login?.fields;
+  if (!fields || fields.length === 0) return true;
+  return !fields.some((f) => f.type === "code" || f.type === "captcha" || f.type === "turnstile");
+}
+
 export type SourceCapabilities = {
   home: boolean;
   search: boolean;
@@ -475,6 +742,7 @@ export type InstalledSourceSummary = {
   capabilities: SourceCapabilities;
   catalog?: SourceCatalogConfig;
   links?: SourceLinksConfig;
+  account?: SourceAccountConfig;
   updateUrls: string[];
   signature: { status: "trusted" | "self_signed" | "unsigned" | string; keyId: string; fingerprint: string };
   installedAt: number;
@@ -637,6 +905,38 @@ export type LanPushClientResult = {
   legacySourceOnly: boolean;
 };
 
+export type {
+  LanCatalogItem,
+  LanCatalogStatus,
+  LanConnectResult,
+  LanConnectStatus,
+  LanDeviceConfig,
+  LanDeviceKind,
+  LanDiscoveredPeer,
+  LanEdition,
+  LanHandoffEvent,
+  LanHandoffKind,
+  LanHandoffPayload,
+  LanHandoffResult,
+  LanIncomingRequest,
+  LanOutgoingSas,
+  LanPairedPeerSummary,
+  LanPeerCatalog,
+  LanSessionClosedEvent,
+  LanSessionConnectedEvent,
+  LanSessionInfo,
+  LanSourceLibraryBucket,
+  LanSourceOrgEntry,
+  LanSourcesReceivedEvent,
+  LanSourceTransferFailure,
+  LanSourceTransferReport,
+  LanSyncContentPrefs,
+  LanSyncPayload,
+  LanSyncPlaybackPrefs,
+  LanSyncReceivedEvent,
+  LanSyncStateResult,
+} from "../lan/types";
+
 export type LanPushStatus = {
   active: boolean;
   pairing?: boolean;
@@ -644,6 +944,70 @@ export type LanPushStatus = {
   code?: string | null;
   lastImported?: InstalledSourceSummary | null;
   lastSync?: TvSyncEnvelope | null;
+};
+
+/* ── 官方语言包 ─────────────────────────────────────────── */
+
+export type I18nRegistryPack = {
+  locale: string;
+  name: string;
+  nativeName: string;
+  htmlLang: string;
+  dir: string;
+  tier: "official" | "community" | string;
+  packVersion: string;
+  author: string;
+  translatedKeys: number;
+  totalKeys: number;
+  coverage: number;
+  sizeBytes: number;
+  fileSha256: string;
+  asset: string;
+};
+
+export type I18nRegistrySnapshot = {
+  revision: number;
+  generatedAt: string;
+  sourceKeyCount: number;
+  packs: I18nRegistryPack[];
+  stale: boolean;
+  verifiedSignature: boolean;
+  fetchedAt: number;
+};
+
+export type I18nInstalledPack = {
+  locale: string;
+  name: string;
+  nativeName: string;
+  htmlLang: string;
+  dir: string;
+  packVersion: string;
+  author: string;
+  fileSha256: string;
+  sizeBytes: number;
+  installedAt: number;
+  coverage?: number;
+  tier?: string;
+};
+
+export type I18nLoadedPack = {
+  locale: string;
+  name: string;
+  nativeName: string;
+  htmlLang: string;
+  dir: string;
+  packVersion: string;
+  author: string;
+  fileSha256: string;
+  messages: Record<string, string>;
+};
+
+export type I18nDownloadProgress = {
+  locale: string;
+  phase: "connecting" | "downloading" | "verifying" | "saving" | "ready" | "error";
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
 };
 
 /** `https://a.b/c` → `a.b`（线路展示用） */
@@ -705,8 +1069,8 @@ export async function selfTest(): Promise<string> {
 
 export const fmt = (n: number | undefined) => {
   const v = Number(n) || 0;
-  if (v >= 100_000_000) return tr("{0}亿", (v / 100_000_000).toFixed(1).replace(/\.0$/, ""));
-  if (v >= 10_000) return tr("{0}万", (v / 10_000).toFixed(1).replace(/\.0$/, ""));
+  if (v >= 100_000_000) return tr("shared.n00m", (v / 100_000_000).toFixed(1).replace(/\.0$/, ""));
+  if (v >= 10_000) return tr("shared.n0k", (v / 10_000).toFixed(1).replace(/\.0$/, ""));
   return String(v);
 };
 

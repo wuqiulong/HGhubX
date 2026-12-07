@@ -10,10 +10,24 @@ import type { VideoHandle } from "../playback";
 import type { Detail } from "../../shared/api/types";
 import type { Toast } from "../../shared/model/store";
 import { resolveFullscreenEpisodeSwipe } from "./fullscreenEpisodeSwipe";
-import { resolveIosDuoLayout, useIosDuoLayout } from "../../shared/lib/iosDuo";
+import {
+  isAutoFullscreenSlab,
+  resolveViewportLayout,
+  useViewportLayout,
+  type ViewportLayout,
+} from "../../shared/lib/viewportLayout";
 import { tr } from "../../shared/i18n";
 
-export type PinchState = { d0: number; mx0: number; my0: number; s0: number; x0: number; y0: number };
+export type PinchState = {
+  d0: number;
+  mx0: number;
+  my0: number;
+  s0: number;
+  x0: number;
+  y0: number;
+  rect?: { left: number; top: number; width: number; height: number };
+  rotation?: 0 | 90;
+};
 export type FeedPanel = "episodes" | "comments" | "article" | "detail" | "more" | null;
 
 type DesktopStep = { kind: "episode"; ep: number } | { kind: "video" } | { kind: "blocked"; message: string };
@@ -31,7 +45,7 @@ type Args = {
   active: boolean;
   isItemAllowed: (id: number | undefined) => boolean;
   isDesktop: boolean;
-  iosDuoEnabled: boolean;
+  iosDuoEnabled?: boolean;
   fs: boolean;
   setFs: (v: boolean) => void;
   setClean: (v: boolean) => void;
@@ -50,7 +64,7 @@ type Args = {
 
 export function useFeedViewport({
   playerRootRef, boxRef, videoRef, pinchRef, videoIds, effectiveVideoIds, startIndex, mode, kind, active, isItemAllowed,
-  isDesktop, iosDuoEnabled, fs, setFs, setClean, paused, wake, swipeEp, epMap, setEpMap, details, canSelectEpisodes, setPanel, onNearEnd, toast,
+  isDesktop, iosDuoEnabled = !isDesktop, fs, setFs, setClean, paused, wake, swipeEp, epMap, setEpMap, details, canSelectEpisodes, setPanel, onNearEnd, toast,
 }: Args) {
   const [position, setPosition] = useState(() => ({ id: videoIds[startIndex], index: startIndex }));
   const index = useMemo(() => {
@@ -91,15 +105,20 @@ export function useFeedViewport({
   const [vpLandscape, setVpLandscape] = useState(
     () => typeof window !== "undefined" && window.innerWidth > window.innerHeight,
   );
+  const forcedOrientationRef = useRef(false);
+  const duo = useViewportLayout(!isDesktop && iosDuoEnabled);
+  const lastDuoRef = useRef<ViewportLayout>(duo);
   const viewportRef = useRef({
     w: typeof window !== "undefined" ? window.innerWidth : 0,
     h: typeof window !== "undefined" ? window.innerHeight : 0,
     isLand: typeof window !== "undefined" && window.innerWidth > window.innerHeight,
+    canAutoFs: typeof window !== "undefined"
+      ? isAutoFullscreenSlab(window.innerWidth, window.innerHeight, !isDesktop && iosDuoEnabled ? duo.splitMode : "none")
+      : false,
   });
-  const forcedOrientationRef = useRef(false);
-  const duo = useIosDuoLayout(!isDesktop && iosDuoEnabled);
-  const duoRef = useRef(duo);
-  duoRef.current = duo;
+  const manualExitInLandRef = useRef(false);
+  const exitedByViewportRef = useRef(false);
+  const suppressAndroidBounceUntilRef = useRef(0);
   const onViewportChangeRef = useRef<(() => void) | null>(null);
   const syncViewportIfChanged = useCallback(() => {
     if (isDesktop || typeof window === "undefined") return;
@@ -146,16 +165,25 @@ export function useFeedViewport({
   const fullscreenRef = useRef(fullscreen);
   fullscreenRef.current = fullscreen;
   const swipeTimer = useRef(0);
+  const goSettleTimer = useRef(0);
+  const pendingGoRef = useRef<{ target: number; id: number; el: HTMLDivElement; height: number; deadline: number } | null>(null);
+  const clearGoSettle = useCallback(() => {
+    window.clearTimeout(goSettleTimer.current);
+    goSettleTimer.current = 0;
+    pendingGoRef.current = null;
+  }, []);
   const suppressScroll = useCallback((ms = 450) => {
     window.clearTimeout(swipeTimer.current);
+    clearGoSettle();
     suppressScrollUntilRef.current = Math.max(suppressScrollUntilRef.current, performance.now() + ms);
-  }, []);
+  }, [clearGoSettle]);
   useLayoutEffect(() => {
     const id = effectiveVideoIds[index];
     if (id !== undefined && (position.id !== id || position.index !== index)) {
       setPosition({ id, index });
       setRenderIndex(index);
     }
+    if (fs || fullscreen || !active) clearGoSettle();
     // The scroll container is recreated after the tag gate/one-time prompt.
     // Anchor by content ID before paint, including a nonzero starting position.
     if (boxRef.current) {
@@ -167,7 +195,7 @@ export function useFeedViewport({
         boxRef.current.scrollTop = top;
       }
     }
-  }, [boxRef, effectiveVideoIds, index, position.id, position.index, allowed, active, fs, fullscreen, vpLandscape, duo.pose, orientTransition]);
+  }, [boxRef, effectiveVideoIds, index, position.id, position.index, allowed, active, fs, fullscreen, vpLandscape, duo.pose, orientTransition, clearGoSettle]);
 
   /* 容器高度变化（横竖屏旋转、进出全屏、地址栏/分屏缩放）时立刻按当前 index 重锚 scrollTop，
      防止浏览器在布局重排期间派发的 scroll 事件拿旧 scrollTop / 新 clientHeight 错切视频（#337）。 */
@@ -196,9 +224,35 @@ export function useFeedViewport({
   const resolveSwipe = useCallback((target: number) => {
     const prev = idxRef.current;
     if (target === prev) return;
+    clearGoSettle();
     idxRef.current = target;
     setIndex(target);
-  }, [setIndex]);
+  }, [clearGoSettle, setIndex]);
+
+  /* 若 iOS WKWebView 的 smooth scrollTo 与 snap-mandatory 冲突在中途停住（如停在约 35% 处），
+     原路径因 Math.round(scrollTop / h) === prev 静默返回导致列表永久悬停在半屏；
+     这里在滚动停顿或超时上限后把位置收敛回目标页。 */
+  const scheduleGoSettle = useCallback((delayMs: number) => {
+    window.clearTimeout(goSettleTimer.current);
+    goSettleTimer.current = window.setTimeout(() => {
+      const pending = pendingGoRef.current;
+      pendingGoRef.current = null;
+      goSettleTimer.current = 0;
+      if (!pending || !activeRef.current || fsRef.current || fullscreenRef.current || pinchRef.current
+        || performance.now() < suppressScrollUntilRef.current) return;
+      const { target, id, el, height } = pending;
+      if (boxRef.current !== el || el.clientHeight <= 0 || Math.abs(el.clientHeight - height) > 1) return;
+      if (idsRef.current[target] !== id) return;
+      const targetTop = target * el.clientHeight;
+      if (Math.abs(el.scrollTop - targetTop) > 1) {
+        anchoredScroll.current = targetTop;
+        el.scrollTop = targetTop;
+      }
+      window.clearTimeout(swipeTimer.current);
+      setRenderIndex(target);
+      resolveSwipe(target);
+    }, Math.max(0, delayMs));
+  }, [boxRef, pinchRef, resolveSwipe]);
 
   /* 滚动定位 */
   const onScroll = useCallback(() => {
@@ -228,6 +282,16 @@ export function useFeedViewport({
       anchoredScroll.current = null;
       if (Math.abs(el.scrollTop - top) <= 1) return;
     }
+    const pending = pendingGoRef.current;
+    if (pending) {
+      if (pending.el !== el || Math.abs(h - pending.height) > 1 || idsRef.current[pending.target] !== pending.id) {
+        clearGoSettle();
+      } else if (Math.abs(el.scrollTop - pending.target * h) <= 1) {
+        clearGoSettle();
+      } else {
+        scheduleGoSettle(Math.min(260, Math.max(0, pending.deadline - performance.now())));
+      }
+    }
     const i = Math.max(0, Math.min(effectiveVideoIds.length - 1, Math.round(el.scrollTop / h)));
     const id = idsRef.current[i];
     if (id === undefined) return;
@@ -244,31 +308,47 @@ export function useFeedViewport({
         || idsRef.current[i] !== id) return;
       resolveSwipe(i);
     }, 150);
-  }, [boxRef, pinchRef, effectiveVideoIds.length, onNearEnd, resolveSwipe, suppressScroll, mode, renderIndex]);
+  }, [boxRef, pinchRef, effectiveVideoIds.length, onNearEnd, resolveSwipe, suppressScroll, clearGoSettle, scheduleGoSettle, mode, renderIndex]);
 
   const go = useCallback((delta: number) => {
     if (!effectiveVideoIds.length) return;
     const next = Math.max(0, Math.min(effectiveVideoIds.length - 1, index + delta));
     if (fs || fullscreenRef.current) {
+      clearGoSettle();
       resolveSwipe(next);
       return;
     }
     const el = boxRef.current;
-    if (!el) return;
-    el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
-  }, [boxRef, fs, index, effectiveVideoIds.length, resolveSwipe]);
+    if (!el || el.clientHeight <= 0) return;
+    const h = el.clientHeight;
+    if (next === index) {
+      clearGoSettle();
+      const targetTop = index * h;
+      if (Math.abs(el.scrollTop - targetTop) > 1) {
+        anchoredScroll.current = targetTop;
+        el.scrollTop = targetTop;
+      }
+      return;
+    }
+    const targetId = idsRef.current[next];
+    if (targetId === undefined) return;
+    anchoredScroll.current = null;
+    pendingGoRef.current = { target: next, id: targetId, el, height: h, deadline: performance.now() + 900 };
+    el.scrollTo({ top: next * h, behavior: "smooth" });
+    scheduleGoSettle(550);
+  }, [boxRef, fs, index, effectiveVideoIds.length, resolveSwipe, clearGoSettle, scheduleGoSettle]);
 
   const resolveDesktopStep = useCallback((dir: number, inFullscreen: boolean): DesktopStep => {
     // Fullscreen on desktop has always kept a multi-episode video in its series.
     const episodeMode = swipeEp || (inFullscreen && (!episodes || totalEpisodes > 1));
     if (kind !== "video" || curId === undefined || !canSelectEpisodes || !episodeMode) return { kind: "video" };
-    if (!episodes) return { kind: "blocked", message: tr("选集暂不可用") };
+    if (!episodes) return { kind: "blocked", message: tr("feed.episodesAreNotAvailableYet") };
     if (!totalEpisodes) return { kind: "video" };
-    if (desktopEpisodeIndex < 0) return { kind: "blocked", message: tr("请先选集") };
+    if (desktopEpisodeIndex < 0) return { kind: "blocked", message: tr("feed.selectAnEpisodeFirst") };
     const next = episodes[desktopEpisodeIndex + dir];
     if (next) return { kind: "episode", ep: next.ep_num };
     if (inFullscreen) {
-      return { kind: "blocked", message: dir < 0 ? tr("当前已是第一集") : tr("当前已是最后一集") };
+      return { kind: "blocked", message: dir < 0 ? tr("feed.alreadyAtTheFirstEpisode") : tr("feed.alreadyAtTheLastEpisode") };
     }
     return { kind: "video" };
   }, [swipeEp, kind, curId, canSelectEpisodes, episodes, totalEpisodes, desktopEpisodeIndex]);
@@ -281,7 +361,7 @@ export function useFeedViewport({
       else if (curId !== undefined) {
         setEpMap((m) => ({ ...m, [curId]: step.ep }));
         setPanel(null);
-        toast?.(tr("第 {0}集{1}", step.ep, ` / ${totalEpisodes}`), "info", "playback-hint");
+        toast?.(tr("feed.ep2", step.ep, ` / ${totalEpisodes}`), "info", "playback-hint");
       }
       return;
     }
@@ -295,7 +375,7 @@ export function useFeedViewport({
       if (result) {
         setEpMap((m) => ({ ...m, [curId]: result.target }));
         setPanel(null);
-        toast?.(tr("第 {0}集{1}", result.target, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
+        toast?.(tr("feed.ep2", result.target, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
         return;
       }
     }
@@ -305,7 +385,7 @@ export function useFeedViewport({
       if (want) {
         setEpMap((m) => ({ ...m, [curId]: want }));
         setPanel(null);
-        toast?.(tr("第 {0}集{1}", want, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
+        toast?.(tr("feed.ep2", want, totalEpisodes ? ` / ${totalEpisodes}` : ""), "info", "playback-hint");
         return;
       }
     }
@@ -360,7 +440,7 @@ export function useFeedViewport({
   const desktopNext = {
     disabled: !nextStep || nextStep.kind === "blocked" || (nextStep.kind === "video" && !hasAdjacentVideo(1)),
     title: nextStep?.kind === "blocked" ? nextStep.message
-      : nextStep?.kind === "episode" ? tr("下一集 ↓") : tr("下一部 ↓"),
+      : nextStep?.kind === "episode" ? tr("feed.nextEp") : tr("feed.nextVideo"),
   };
 
   /* 进出全屏：iOS 会在这时把播放打断，过渡期多补几次 play()（用户主动暂停时不恢复） */
@@ -460,9 +540,15 @@ export function useFeedViewport({
     setMobileOrientation(true);
   }, [isDesktop]);
 
+  const hasAndroidOrientationBridge = () =>
+    typeof window !== "undefined"
+    && typeof (window as Window & { __HG_ANDROID__?: { setOrientation?: unknown } }).__HG_ANDROID__?.setOrientation === "function";
+
   const enterFs = useCallback((landscape: boolean) => {
     /* 全屏按钮属于当前已激活条目。即使高度未变，系统回弹或待定吸附的
        scrollTop 也不代表已切剧；取消待定滚动，保留当前条目（#350、#337）。 */
+    manualExitInLandRef.current = false;
+    suppressAndroidBounceUntilRef.current = 0;
     fsRef.current = true;
     suppressScroll(500);
     setClean(false);
@@ -478,6 +564,10 @@ export function useFeedViewport({
   }, [isDesktop, keepAlive, suppressScroll, setClean, setFs, wake, requestLandscapeOrientation, startOrientTransition]);
 
   const exitFs = useCallback(() => {
+    manualExitInLandRef.current = viewportRef.current.isLand;
+    if (hasAndroidOrientationBridge() && (viewportRef.current.isLand || forcedOrientationRef.current)) {
+      suppressAndroidBounceUntilRef.current = performance.now() + 1200;
+    }
     fsRef.current = false;
     suppressScroll(500);
     setClean(false);
@@ -490,7 +580,74 @@ export function useFeedViewport({
     wake();
   }, [isDesktop, setClean, setFs, keepAlive, suppressScroll, wake, startOrientTransition]);
 
+  const prevFsRef = useRef(fs);
+  useEffect(() => {
+    const wasFs = prevFsRef.current;
+    prevFsRef.current = fs;
+    if (!wasFs || fs || isDesktop) {
+      exitedByViewportRef.current = false;
+      return;
+    }
+    if (viewportRef.current.isLand && !exitedByViewportRef.current) {
+      manualExitInLandRef.current = true;
+    }
+    if (!exitedByViewportRef.current && hasAndroidOrientationBridge()
+      && (viewportRef.current.isLand || forcedOrientationRef.current)) {
+      suppressAndroidBounceUntilRef.current = Math.max(suppressAndroidBounceUntilRef.current, performance.now() + 1200);
+    }
+    exitedByViewportRef.current = false;
+  }, [fs, isDesktop]);
+
   useFsOrientation(fs, isDesktop, keepAlive, active, forcedOrientationRef);
+
+  const applyDuoTransition = useCallback((prevDuo: ViewportLayout, nextDuo: ViewportLayout, fromInactiveWake = false): boolean => {
+    lastDuoRef.current = nextDuo;
+    if (!iosDuoEnabled) return false;
+    if (prevDuo.isInner && !nextDuo.isInner) {
+      setPanel(null);
+      if (fsRef.current) {
+        exitedByViewportRef.current = true;
+        fsRef.current = false;
+        setFs(false);
+      }
+      if (!fromInactiveWake) {
+        keepAlive();
+        wake();
+      }
+      return true;
+    }
+    if (nextDuo.pose === "inner-seated" || nextDuo.splitMode === "seated") {
+      if (fsRef.current) {
+        exitedByViewportRef.current = true;
+        fsRef.current = false;
+        setFs(false);
+      }
+      if (!fromInactiveWake) keepAlive();
+      return true;
+    }
+    if (nextDuo.isInner) {
+      if (!fromInactiveWake && prevDuo.pose !== nextDuo.pose) keepAlive();
+      return true;
+    }
+    return false;
+  }, [iosDuoEnabled, setPanel, setFs, keepAlive, wake]);
+
+  const prevActiveForDuoRef = useRef(active);
+  useEffect(() => {
+    const wasActive = prevActiveForDuoRef.current;
+    prevActiveForDuoRef.current = active;
+    if (isDesktop || !iosDuoEnabled) {
+      lastDuoRef.current = duo;
+      return;
+    }
+    if (!active) return;
+    const prevDuo = lastDuoRef.current;
+    if (prevDuo.pose !== duo.pose || prevDuo.isInner !== duo.isInner) {
+      applyDuoTransition(prevDuo, duo, !wasActive);
+    } else {
+      lastDuoRef.current = duo;
+    }
+  }, [duo, iosDuoEnabled, isDesktop, active, applyDuoTransition]);
 
   /* 仅在播放页处于活跃态且使用过程中发生真实旋转时同步全屏：
      - 竖屏旋转至横屏 → 自动进入全屏；横屏旋转回竖屏 → 自动退出全屏；
@@ -517,54 +674,55 @@ export function useFeedViewport({
       const isOrientationEvent = ev?.type === "orientationchange";
       const isMediaOrientationChange = ev?.type === "change";
       const mediaMatchesLand = ev && "matches" in ev ? ev.matches : isLand;
+      const liveDuo = iosDuoEnabled ? resolveViewportLayout(true) : lastDuoRef.current;
+      const nextCanAutoFs = isAutoFullscreenSlab(w, h, iosDuoEnabled ? liveDuo.splitMode : "none");
+      const prevCanAutoFs = prev.canAutoFs;
       if (!isLand || (widthChanged && !editing)) blockedNarrowLand = false;
+      if (!isLand) manualExitInLandRef.current = false;
       const coalescedMediaFlip =
-        isMediaOrientationChange
+        nextCanAutoFs
+        && isMediaOrientationChange
         && !orientationFlipped
         && !blockedNarrowLand
         && !editing
+        && !manualExitInLandRef.current
         && mediaMatchesLand === isLand
         && fsRef.current !== isLand;
+      viewportRef.current = { w, h, isLand, canAutoFs: nextCanAutoFs };
+      setVpLandscape(isLand);
+      if (!active) return;
       if (isOrientationEvent) {
         cancelAnimationFrame(followUpRaf);
         window.clearTimeout(followUpTimer);
         followUpRaf = requestAnimationFrame(() => onViewportChange());
         followUpTimer = window.setTimeout(() => onViewportChange(), 80);
       }
-      const prevDuo = duoRef.current;
-      const nextDuo = iosDuoEnabled ? resolveIosDuoLayout(true) : prevDuo;
+      const prevDuo = lastDuoRef.current;
+      const nextDuo = iosDuoEnabled ? liveDuo : prevDuo;
       const duoPoseChanged = iosDuoEnabled && prevDuo.pose !== nextDuo.pose;
-      viewportRef.current = { w, h, isLand };
       if (orientationFlipped || coalescedMediaFlip || heightChanged || isOrientationEvent || duoPoseChanged) suppressScroll(550);
-      if (active && (orientationFlipped || coalescedMediaFlip || isOrientationEvent || duoPoseChanged) && !editing) {
+      if ((orientationFlipped || coalescedMediaFlip || isOrientationEvent || duoPoseChanged) && !editing) {
         startOrientTransition("settling", 200);
       }
-      setVpLandscape(isLand);
-      if (iosDuoEnabled && prevDuo.isInner && !nextDuo.isInner) {
-        setPanel(null);
-      }
-      if (iosDuoEnabled && nextDuo.pose === "inner-seated") {
-        if (fsRef.current) {
-          fsRef.current = false;
-          setFs(false);
-        }
-        keepAlive();
-        return;
-      }
-      if (iosDuoEnabled && (nextDuo.isInner || prevDuo.isInner)) {
-        if (duoPoseChanged) keepAlive();
-        return;
-      }
-      if ((!orientationFlipped && !coalescedMediaFlip) || !active) return;
+      if (applyDuoTransition(prevDuo, nextDuo, false)) return;
+      if (!orientationFlipped && !coalescedMediaFlip) return;
       if (isLand && !isOrientationEvent && !coalescedMediaFlip && (!widthChanged || editing)) {
         blockedNarrowLand = true;
         return;
       }
+      if (isLand && performance.now() < suppressAndroidBounceUntilRef.current) {
+        manualExitInLandRef.current = true;
+        return;
+      }
       if (isLand) {
+        if (!nextCanAutoFs) return;
+        manualExitInLandRef.current = false;
         fsRef.current = true;
         setClean(false);
         setFs(true);
       } else {
+        if (!nextCanAutoFs && !prevCanAutoFs) return;
+        exitedByViewportRef.current = true;
         fsRef.current = false;
         setFs(false);
       }
@@ -595,7 +753,7 @@ export function useFeedViewport({
         else mql.removeListener?.(onViewportChange);
       }
     };
-  }, [isDesktop, iosDuoEnabled, active, suppressScroll, startOrientTransition, setClean, setFs, setPanel, keepAlive, wake]);
+  }, [isDesktop, iosDuoEnabled, active, suppressScroll, startOrientTransition, applyDuoTransition, setClean, setFs, keepAlive, wake]);
 
   /* 页面重新变为活跃时仅同步视口方向基线，不自动切换全屏，
      确保横屏进入或从其他页面切回首页时保持常规界面，同时为后续旋转提供准确基线。 */
@@ -608,9 +766,10 @@ export function useFeedViewport({
     const h = window.innerHeight;
     if (w <= 0 || h <= 0) return;
     const isLand = w > h;
-    viewportRef.current = { w, h, isLand };
+    const splitMode = iosDuoEnabled ? resolveViewportLayout(true).splitMode : "none";
+    viewportRef.current = { w, h, isLand, canAutoFs: isAutoFullscreenSlab(w, h, splitMode) };
     setVpLandscape(isLand);
-  }, [isDesktop, active]);
+  }, [isDesktop, iosDuoEnabled, active]);
 
   /* 全屏切换或视口旋转后校准滚动容器 scrollTop：
      - 进入全屏时非当前项已隐藏，当前项位于顶部 scrollTop = 0；
@@ -643,7 +802,7 @@ export function useFeedViewport({
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [boxRef, active, fs, fullscreen, vpLandscape, duo.pose, index, suppressScroll, syncViewportIfChanged]);
+  }, [boxRef, active, fs, fullscreen, vpLandscape, duo.pose, suppressScroll, syncViewportIfChanged]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -652,10 +811,11 @@ export function useFeedViewport({
       closeFallbackFs();
       window.clearTimeout(orientTimerRef.current);
       window.clearTimeout(swipeTimer.current);
+      clearGoSettle();
       for (const t of keepAliveTimers.current) window.clearTimeout(t);
       keepAliveTimers.current = [];
     };
-  }, [closeFallbackFs]);
+  }, [closeFallbackFs, clearGoSettle]);
 
   return {
     idsRef,

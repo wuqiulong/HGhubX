@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { createServer } from "vite";
+import { allocLoopbackPort } from "../scripts/fixtures/vite-port.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const output = path.join(root, "test-results");
@@ -11,7 +12,7 @@ const vite = await createServer({
   root,
   configFile: path.join(root, "vite.config.ts"),
   logLevel: "error",
-  server: { host: "127.0.0.1", port: 0, strictPort: false },
+  server: { host: "127.0.0.1", port: await allocLoopbackPort(), strictPort: false },
 });
 let browser;
 try {
@@ -70,7 +71,13 @@ try {
   assert.equal(await page.locator(".feed-current-quality").innerText(), "HD");
   assert.equal(await page.locator(".mobile-episode-indicator").count(), 0);
   assert.equal(await page.locator(".mobile-video-episode").innerText(), "第1集");
-  assert.equal(await page.locator(".feed-mobile-top-tools button").count(), 0);
+  assert.equal(await page.locator(".feed-mobile-top-tools button").count(), 1);
+  await page.locator(".feed-current-quality").click();
+  assert.equal(await probe("preferHevc"), false);
+  assert.equal(await page.locator(".feed-current-quality").innerText(), "SD");
+  await page.locator(".feed-current-quality").click();
+  assert.equal(await probe("preferHevc"), true);
+  assert.equal(await page.locator(".feed-current-quality").innerText(), "HD");
   assert.deepEqual(await page.locator(".mobile-playback-quick").evaluateAll(buttons => buttons.map(button => button.getAttribute("aria-label"))), ["取消静音", "关闭上下划切集"]);
   assert.equal(await page.getByRole("button", { name: "搜索", exact: true }).count(), 0);
   assert.equal(await page.getByRole("button", { name: "视频详情", exact: true }).count(), 0);
@@ -150,24 +157,31 @@ try {
   assert.ok(exitBox && exitBox.x >= 329 && exitBox.x + exitBox.width <= 390 - 10);
   assert.ok(exitBox.y > 844 - 60);
   assert.equal(await page.getByRole("button", { name: "退出全屏" }).count(), 1);
-  const fullscreenQuality = await page.locator(".feed-current-quality").boundingBox();
-  assert.ok(fullscreenQuality && fullscreenQuality.x + fullscreenQuality.width >= 370);
+  const fullscreenTopTools = await page.locator(".feed-mobile-top-tools").boundingBox();
+  assert.ok(fullscreenTopTools && fullscreenTopTools.x + fullscreenTopTools.width >= 370);
+  assert.equal(await page.locator(".feed-mobile-top-tools [aria-label*='静音']").count(), 1);
+  assert.equal(await page.locator(".feed-mobile-top-tools [aria-label='锁定屏幕']").count(), 1);
+  assert.equal(await page.locator(".feed-mobile-top-tools [aria-label='更多播放设置']").count(), 1);
   assert.equal(await page.locator(".mobile-fs-controls [aria-label*='静音']").count(), 0);
   assert.equal(await page.locator(".mobile-fs-controls [aria-label*='切集']").count(), 0);
   assert.equal(await page.locator(".mobile-fs-controls [aria-label*='下集']").count(), 0);
+  // Tapping fullscreen header title opens detail drawer; tapping episode pill opens episodes drawer.
+  await page.locator(".mobile-fs-title-btn").click();
+  assert.equal(await probe("panel"), "detail");
+  await page.evaluate(() => document.querySelector(".ios-overlay-backdrop")?.click());
+  await page.waitForFunction(() => window.homeControlsProbe.panel() === null);
+  await page.locator(".mobile-fs-ep-btn").click();
+  assert.equal(await probe("panel"), "episodes");
+  await page.evaluate(() => document.querySelector(".ios-overlay-backdrop")?.click());
+  await page.waitForFunction(() => window.homeControlsProbe.panel() === null);
   const fullscreenTime = page.locator(".mobile-fs-time");
   await fullscreenTime.waitFor();
   assert.match(await fullscreenTime.innerText(), /^00:00 \/ 02:00$/);
   assert.equal(await page.locator(".mobile-fs-duration").count(), 0);
-  const fullscreenSpeed = page.locator(".mobile-fs-controls [aria-label^='播放速度']");
+  const fullscreenSpeed = page.locator(".mobile-fs-controls [aria-label^='切换倍速']");
   await fullscreenSpeed.click();
-  const speedSheet = page.getByRole("dialog", { name: "播放速度", exact: true });
-  await speedSheet.waitFor();
-  await speedSheet.locator(".playback-speed-option").nth(0).click();
-  await speedSheet.waitFor({ state: "detached" });
-  assert.equal(await probe("rate"), 0.5);
+  assert.equal(await probe("rate"), 1.25);
   assert.equal(await page.getByRole("button", { name: "解除倍速锁定", exact: true }).count(), 0);
-  await page.evaluate(() => window.homeControlsProbe.setRate(1));
   await page.evaluate(() => {
     window.homeControlsProbe.setClean(true);
     window.homeControlsProbe.setFsIdle(true);
@@ -175,12 +189,13 @@ try {
   await page.waitForTimeout(150);
   assert.equal(await page.locator(".feed-current-quality").count(), 0);
   assert.equal(await page.locator(".mobile-fs-controls").count(), 0);
-  assert.equal(await page.locator(".mobile-clean-lock").count(), 0, "Idle fullscreen must hide the clean lock with the other controls");
+  assert.equal(await page.locator(".feed-mobile-top-tools [aria-label='锁定屏幕']").count(), 0, "Idle fullscreen must hide top-right lock with the other controls");
   await page.evaluate(() => window.homeControlsProbe.setFsIdle(false));
   await page.locator(".feed-current-quality").waitFor();
   await page.locator(".mobile-fs-controls").waitFor();
-  const fullscreenCleanLock = await page.locator(".mobile-clean-lock").boundingBox();
-  assert.ok(fullscreenCleanLock && fullscreenCleanLock.x + fullscreenCleanLock.width >= 370 && Math.abs(fullscreenCleanLock.y + fullscreenCleanLock.height / 2 - 422) < 4);
+  const fullscreenLockBtn = await page.locator(".feed-mobile-top-tools [aria-label='锁定屏幕']").boundingBox();
+  assert.ok(fullscreenLockBtn && fullscreenLockBtn.y < 60 && fullscreenLockBtn.x > 250);
+  assert.equal(await page.locator(".mobile-clean-lock").count(), 0, "Fullscreen must not duplicate the side clean-lock button");
   await page.evaluate(() => {
     window.homeControlsProbe.setClean(false);
     window.homeControlsProbe.setFsIdle(false);
@@ -217,24 +232,37 @@ try {
   await page.locator(".playback-settings-sheet").waitFor();
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(output, "home-settings-portrait.png") });
+  // Quick Control Center 4-column tiles (mute, lock, favorite, like, comments, swipe, episodes, replay; no software volume slider)
+  assert.equal(await page.locator(".playback-quick-tile").count(), 8);
+  assert.equal(await page.locator(".playback-settings-sheet input[type='range']").count(), 0, "Mobile Quick Control Center must not render a software volume slider");
+  await page.locator('[data-quick-action="mute"]').click();
+  assert.equal(await probe("muted"), true);
+  await page.locator('[data-quick-action="favorite"]').click();
+  assert.equal(await probe("collected"), true);
+  await page.locator('[data-quick-action="like"]').click();
+  assert.equal(await probe("liked"), true);
+  await page.locator('[data-quick-action="swipeEpisode"]').click();
+  assert.equal(await probe("swipeEp"), true);
   const hdToggle = page.locator(".playback-setting-row").filter({ hasText: "优先高清" }).getByRole("switch");
   assert.equal(await hdToggle.getAttribute("aria-checked"), "true");
   await hdToggle.click();
   assert.equal(await probe("preferHevc"), false);
   assert.equal(await page.locator(".feed-current-quality").innerText(), "SD");
-  await page.getByRole("button", { name: "播放倍速", exact: true }).click();
-  const rateSheet = page.getByRole("dialog", { name: "播放速度", exact: true });
-  await rateSheet.waitFor();
-  await rateSheet.locator(".playback-speed-option").filter({ hasText: /^1.5x$/ }).click();
-  await rateSheet.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "倍速 3 倍", exact: true }).click();
+  assert.equal(await probe("rate"), 3);
+  await page.getByRole("button", { name: "倍速 1.5 倍", exact: true }).click();
   assert.equal(await probe("rate"), 1.5);
   await page.getByRole("button", { name: "铺满", exact: true }).click();
   assert.equal(await probe("portraitFit"), "cover");
-  assert.equal(await page.locator(".playback-settings-row").filter({ hasText: "上下划切集" }).count(), 0);
-  assert.equal(await page.locator(".playback-settings-row").filter({ hasText: "静音" }).count(), 0);
-  assert.equal(await page.locator(".playback-setting-action").count(), 0);
-  await page.getByRole("button", { name: "关闭播放设置" }).click();
-  console.log("✓ quality, rate, and fit remain in settings; primary playback actions stay in the dock");
+  await page.locator('[data-quick-action="replay"]').click();
+  assert.equal(await probe("replayed"), 1);
+  assert.equal(await probe("panel"), null);
+  // Direct lock screen from non-fullscreen portrait via 「更多」 without entering clean mode first
+  await page.getByRole("button", { name: "更多播放设置" }).click();
+  await page.locator('[data-quick-action="lockControls"]').click();
+  assert.equal(await probe("locked"), true);
+  await page.evaluate(() => window.homeControlsProbe.setLocked(false));
+  console.log("✓ Quick Control Center hosts 4-col quick actions, portrait direct lock, quality, fit, and 0.5x–3x rates");
 
   await page.locator(".mobile-playback-episodes").click();
   await page.getByRole("button", { name: "详情", exact: true }).click();
@@ -269,23 +297,12 @@ try {
   assert.ok(drawer && drawer.x > 400 && drawer.width <= 381 && Math.abs(drawer.height - 390) < 2);
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(output, "home-settings-landscape.png") });
-  await page.getByRole("button", { name: "播放倍速", exact: true }).click();
-  const landscapeRateSheet = page.getByRole("dialog", { name: "播放速度", exact: true });
-  await landscapeRateSheet.waitFor();
-  const landscapeRates = await landscapeRateSheet.locator(".playback-speed-option").evaluateAll(buttons => buttons.map(button => button.innerText));
-  assert.equal(landscapeRates.length, 19);
-  assert.equal(landscapeRates[0], "0.5x");
-  assert.equal(landscapeRates[landscapeRates.length - 1], "10x");
-  const landscapeGrid = await landscapeRateSheet.locator(".playback-speed-grid").evaluate(grid => {
-    const rect = grid.getBoundingClientRect();
-    return { bottom: rect.bottom, scrollable: grid.scrollHeight > grid.clientHeight };
-  });
-  assert.ok(landscapeGrid.bottom <= 390 && landscapeGrid.scrollable, "the speed grid scrolls inside the landscape drawer");
-  await landscapeRateSheet.locator(".playback-speed-option").filter({ hasText: /^10x$/ }).click();
-  await landscapeRateSheet.waitFor({ state: "detached" });
-  assert.equal(await probe("rate"), 10);
-  const landscapeSpeedLabel = await page.getByRole("button", { name: "播放倍速", exact: true }).innerText();
-  assert.equal(landscapeSpeedLabel, "10x");
+  const landscapeRates = await page.locator(".playback-setting-rates .ios-segmented-items>.ios-button").evaluateAll(buttons => buttons.map(button => {
+    const rect = button.getBoundingClientRect();
+    return { label: button.getAttribute("aria-label"), bottom: rect.bottom };
+  }));
+  assert.equal(landscapeRates.length, 7);
+  assert.ok(landscapeRates.every(rate => rate.bottom <= 390));
   await page.getByRole("button", { name: "关闭播放设置" }).click();
   console.log("✓ landscape keeps social actions in one column and opens playback settings as a right drawer");
 

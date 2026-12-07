@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, type InstalledSourceSummary, type LanPushSession, type TvSyncEnvelope } from "../shared/api/api";
+import { formatUserError } from "../shared/api/errorFormat";
+import { N_, tr, trDynamic } from "../shared/i18n";
 import QrCode from "../shared/ui/QrCode";
+
+/** Legacy v1 TV phone-sync i18n keys retained until deprecated pack entries are pruned. */
+export const LEGACY_TV_SYNC_I18N_KEYS = [
+  N_("tv.settings.group.phoneSync"),
+  N_("tv.pairedDevices"),
+  N_("tv.afterPairingOnceYourPhoneCan"),
+  N_("tv.unpair"),
+  N_("tv.confirmUnpairTitle"),
+  N_("tv.confirmUnpairBody"),
+  N_("tv.scanQrToImport"),
+] as const;
 
 type SyncDoneInfo = {
   peer?: string;
@@ -38,7 +51,7 @@ export default function TvLanPushPanel({
 
     void api.sourceLanPushStart()
       .then((s) => { if (alive) { setSession(s); setStartError(""); } })
-      .catch((e) => { if (alive) setStartError(e instanceof Error ? e.message : String(e || "局域网服务启动失败")); });
+      .catch((e) => { if (alive) setStartError(formatUserError(e, N_("tv.failedToStartLanService"))); });
 
     const onSyncApplied = (ev: Event) => {
       if (!alive) return;
@@ -55,7 +68,7 @@ export default function TvLanPushPanel({
         typeof env.sync.autoLine === "boolean",
       );
       setSynced({
-        peer: env.peerName || "手机",
+        peer: env.peerName ? trDynamic(env.peerName) : tr("tv.phone"),
         hasSource: Boolean(env.source),
         hasLib,
         hasPrefs,
@@ -79,8 +92,8 @@ export default function TvLanPushPanel({
       lastLegacyRef.current = key;
       window.dispatchEvent(new Event("hg:line-changed"));
       window.dispatchEvent(new Event("hg:source-changed"));
-      const msg = `已导入 ${s.name} v${s.version}`;
-      setSynced({ peer: "手机", hasSource: true, hasLib: false, hasPrefs: false, summary: msg });
+      const msg = tr("common.importedV", s.name, s.version);
+      setSynced({ peer: tr("tv.phone"), hasSource: true, hasLib: false, hasPrefs: false, summary: msg });
       onMessageRef.current?.(msg);
       window.clearTimeout(doneTimerRef.current);
       doneTimerRef.current = window.setTimeout(() => {
@@ -105,27 +118,27 @@ export default function TvLanPushPanel({
     <div className={`tv-connect-card${compact ? " is-compact" : ""}`}>
         {session?.url && (
           <div className="tv-connect-qr">
-            <QrCode value={session.url} size={240} quietZone={2} />
+            <QrCode value={session.url} size={240} quietZone={2} ariaLabel={tr("tv.qrCodeAriaLabel")} />
           </div>
         )}
 
         <div className="tv-connect-info">
-          <div className="tv-connect-title">手机扫码或局域网直连</div>
+          <div className="tv-connect-title">{tr("tv.scanQrOrConnectOnLan")}</div>
 
           {session?.code && (
             <div className="tv-pair-code-row">
-              <span className="tv-pair-code-label">配对码</span>
+              <span className="tv-pair-code-label">{tr("tv.pairingCode")}</span>
               <span className="tv-pair-code">{session.code.split("").join(" ")}</span>
             </div>
           )}
 
           {synced ? (
             <div className="tv-sync-steps" role="status">
-              <span className="tv-sync-done-head">✓ 已连接{synced.peer}</span>
+              <span className="tv-sync-done-head">{tr("tv.connectedTo", synced.peer)}</span>
               <div className="tv-sync-pills">
-                {synced.hasSource && <span className="tv-sync-pill">✓ 视频源</span>}
-                {synced.hasLib && <span className="tv-sync-pill">✓ 片库与进度</span>}
-                {synced.hasPrefs && <span className="tv-sync-pill">✓ 偏好设置</span>}
+                {synced.hasSource && <span className="tv-sync-pill">✓ {tr("nav.sources")}</span>}
+                {synced.hasLib && <span className="tv-sync-pill">✓ {tr("tv.libraryAndProgress")}</span>}
+                {synced.hasPrefs && <span className="tv-sync-pill">✓ {tr("tv.preferences")}</span>}
               </div>
             </div>
           ) : startError && !session?.url ? (
@@ -133,7 +146,7 @@ export default function TvLanPushPanel({
           ) : (
             <div className="tv-connect-status" role="status">
               <span className="tv-connect-dot" aria-hidden="true" />
-              <span>等待手机连接</span>
+              <span>{tr("tv.waitingForPhone")}</span>
               {session?.ip && <span className="tv-connect-ip">{session.ip}</span>}
             </div>
           )}
@@ -141,7 +154,7 @@ export default function TvLanPushPanel({
           {startError && !session?.url && (
             <div className="tv-options tv-connect-actions" data-tv-region="source-import" data-tv-columns="1">
               <button data-tv-focus="source-retry-lan" onClick={() => setRetryTick((n) => n + 1)}>
-                重试
+                {tr("common.retry")}
               </button>
             </div>
           )}
