@@ -1,6 +1,6 @@
 import { Button, SegmentedControl, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
-import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { api, APP_VERSION, fmt, fmtTime, isMobile, platform } from "../../shared/api/api";
 import type { Detail, Post } from "../../shared/api/types";
@@ -36,6 +36,9 @@ import { registerOverlayBack } from "../../shared/lib/back";
 const TvQrSyncModal = lazy(() => import("../settings/TvQrSyncModal"));
 
 const FAVORITE_REFRESH_TOAST_TAG = "favorite-refresh";
+const SNAPSHOT_COALESCE_MS = 1000;
+const HYDRATE_UI_BATCH_SIZE = 24;
+const HYDRATE_UI_FLUSH_MS = 250;
 const FILTER_MENU_GAP = 8;
 const FILTER_MENU_MARGIN = 12;
 const PULL_REFRESHING_HEIGHT = 40;
@@ -112,11 +115,28 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
    * 合入渲染视图：卡片与重验请求同帧出现，不等任何 api_video 响应（#386）。
    * 内存态（重验结果）优先于快照旧值。 */
   const [snapshotClearTick, setSnapshotClearTick] = useState(0);
+  const mountGenerationRef = useRef(accountGeneration());
+  const pendingSnapshotRef = useRef<{ videos: Record<number, Detail>; posts: Record<number, Post>; hasData: boolean }>({
+    videos: {},
+    posts: {},
+    hasData: false,
+  });
+  const snapshotWriteTimerRef = useRef<number | undefined>(undefined);
+  const discardPendingSnapshot = useCallback(() => {
+    if (snapshotWriteTimerRef.current !== undefined) {
+      window.clearTimeout(snapshotWriteTimerRef.current);
+      snapshotWriteTimerRef.current = undefined;
+    }
+    pendingSnapshotRef.current = { videos: {}, posts: {}, hasData: false };
+  }, []);
   useEffect(() => {
-    const onCleared = () => setSnapshotClearTick((n) => n + 1);
+    const onCleared = () => {
+      discardPendingSnapshot();
+      setSnapshotClearTick((n) => n + 1);
+    };
     window.addEventListener(FAVORITE_SNAPSHOTS_CLEARED_EVENT, onCleared);
     return () => window.removeEventListener(FAVORITE_SNAPSHOTS_CLEARED_EVENT, onCleared);
-  }, []);
+  }, [discardPendingSnapshot]);
   const snapshotScope = useMemo<FavoriteSnapshotScope>(
     () => ({ sourceId: snapshotSourceId, userId: user?.id ?? null }),
     [snapshotSourceId, user?.id],
@@ -152,6 +172,70 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     videoIds: [...favsRef.current, ...historyRef.current.map(row => row.id)],
     postIds: postFavsRef.current,
   });
+  const flushCoalescedSnapshot = useCallback((flushDisk = true) => {
+    if (snapshotWriteTimerRef.current !== undefined) {
+      window.clearTimeout(snapshotWriteTimerRef.current);
+      snapshotWriteTimerRef.current = undefined;
+    }
+    const pending = pendingSnapshotRef.current;
+    const sameSession = accountGeneration() === mountGenerationRef.current;
+    if (pending.hasData) {
+      pendingSnapshotRef.current = { videos: {}, posts: {}, hasData: false };
+      if (sameSession && sourceReadyRef.current && snapshotScopeRef.current.sourceId) {
+        saveFavoriteSnapshot(
+          snapshotScopeRef.current,
+          {
+            ...(Object.keys(pending.videos).length > 0 ? { videos: pending.videos } : {}),
+            ...(Object.keys(pending.posts).length > 0 ? { posts: pending.posts } : {}),
+          },
+          keepSnapshot(),
+        );
+      }
+    }
+    if (flushDisk && sameSession) {
+      flushFavoriteSnapshot();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountGeneration]);
+  const queueSnapshotPatch = useCallback((patch: { videos?: Record<number, Detail>; posts?: Record<number, Post> }) => {
+    if (!sourceReadyRef.current || !snapshotScopeRef.current.sourceId) return;
+    if (accountGeneration() !== mountGenerationRef.current) return;
+    const pending = pendingSnapshotRef.current;
+    let added = false;
+    if (patch.videos) {
+      for (const [id, detail] of Object.entries(patch.videos)) {
+        pending.videos[Number(id)] = detail;
+        added = true;
+      }
+    }
+    if (patch.posts) {
+      for (const [id, post] of Object.entries(patch.posts)) {
+        pending.posts[Number(id)] = post;
+        added = true;
+      }
+    }
+    if (!added) return;
+    pending.hasData = true;
+    if (snapshotWriteTimerRef.current === undefined) {
+      snapshotWriteTimerRef.current = window.setTimeout(() => {
+        snapshotWriteTimerRef.current = undefined;
+        flushCoalescedSnapshot(false);
+      }, SNAPSHOT_COALESCE_MS);
+    }
+  }, [accountGeneration, flushCoalescedSnapshot]);
+  useEffect(() => {
+    const flushNow = () => flushCoalescedSnapshot(true);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushNow();
+    };
+    window.addEventListener("pagehide", flushNow);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flushNow);
+      document.removeEventListener("visibilitychange", onVisibility);
+      flushCoalescedSnapshot(true);
+    };
+  }, [flushCoalescedSnapshot]);
   const fetchVideoDetail = (id: number): Promise<Detail> => {
     const existing = inFlightVideosRef.current.get(id);
     if (existing) return existing;
@@ -172,13 +256,13 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       videoLoadedAtRef.current.set(detail.id, Date.now());
       setVideoCache((previous) => ({ ...previous, [detail.id]: detail }));
       if (sourceReadyRef.current && snapshotScopeRef.current.sourceId) {
-        saveFavoriteSnapshot(snapshotScopeRef.current, { videos: { [detail.id]: detail } }, keepSnapshot());
+        queueSnapshotPatch({ videos: { [detail.id]: detail } });
       }
     };
     window.addEventListener(DETAIL_LOADED_EVENT, onDetailLoaded);
     return () => window.removeEventListener(DETAIL_LOADED_EVENT, onDetailLoaded);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountScope, lineEpoch]);
+  }, [accountScope, lineEpoch, queueSnapshotPatch]);
   const initialBatch = isMobile ? 12 : 24;
   const [limits, setLimits] = useState({ favVideo: initialBatch, favPost: initialBatch, history: initialBatch });
   const limitsRef = useRef(limits);
@@ -294,37 +378,57 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         if (!current() || !result) return;
         videoLoadedAtRef.current.set(continueId, Date.now());
         setVideoCache((previous) => ({ ...previous, [continueId]: result }));
-        saveFavoriteSnapshot(snapshotScopeRef.current, { videos: { [continueId]: result } }, keepSnapshot());
+        queueSnapshotPatch({ videos: { [continueId]: result } });
       };
       if (tabRef.current === "history") {
         const targets = historyRef.current.slice(0, limitsRef.current.history).map((row) => row.id);
         const targetSet = new Set(targets);
         const failedList: number[] = [];
+        let bufferedVideos: Record<number, Detail> = {};
+        let bufferedCount = 0;
+        let lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const flushUiVideos = (urgent: boolean) => {
+          if (bufferedCount === 0) return;
+          const patch = bufferedVideos;
+          bufferedVideos = {};
+          bufferedCount = 0;
+          lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+          const apply = () => setVideoCache((previous) => ({ ...previous, ...patch }));
+          if (urgent) apply();
+          else startTransition(apply);
+        };
         for (let offset = 0; offset < targets.length; offset += 6) {
           const batch = targets.slice(offset, offset + 6);
           const results = await Promise.allSettled(batch.map((id) => fetchVideoDetail(id)));
           if (!current()) return;
           const loaded: Record<number, Detail> = {};
+          let hasUncached = false;
           results.forEach((result, index) => {
             const id = batch[index];
             if (result.status === "fulfilled" && result.value) {
+              if (!viewVideoCacheRef.current[id]) hasUncached = true;
               loaded[id] = result.value;
+              bufferedVideos[id] = result.value;
+              bufferedCount += 1;
               videoLoadedAtRef.current.set(id, Date.now());
             } else if (!viewVideoCacheRef.current[id]) {
               failedList.push(id);
             }
           });
           if (Object.keys(loaded).length > 0) {
-            setVideoCache((previous) => ({ ...previous, ...loaded }));
-            saveFavoriteSnapshot(snapshotScopeRef.current, { videos: loaded }, keepSnapshot());
+            queueSnapshotPatch({ videos: loaded });
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            if (hasUncached) flushUiVideos(true);
+            else if (bufferedCount >= HYDRATE_UI_BATCH_SIZE || now - lastUiFlushAt >= HYDRATE_UI_FLUSH_MS) flushUiVideos(false);
           }
         }
+        flushUiVideos(true);
         if (continueId !== null && !targetSet.has(continueId)) {
           await refreshContinueOutsideTargets();
-          flushFavoriteSnapshot();
+          flushCoalescedSnapshot(true);
           if (!current()) return;
         } else {
-          flushFavoriteSnapshot();
+          flushCoalescedSnapshot(true);
         }
         setFailedIds(failedList);
         toast(tr("account.watchHistoryRefreshed"), "ok", FAVORITE_REFRESH_TOAST_TAG);
@@ -343,27 +447,45 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           });
         }
         setPostCache((previous) => ({ ...previous, ...loaded }));
-        saveFavoriteSnapshot(snapshotScope, { posts: loaded }, keepSnapshot());
+        queueSnapshotPatch({ posts: loaded });
         await refreshContinueOutsideTargets();
-        flushFavoriteSnapshot();
+        flushCoalescedSnapshot(true);
         if (!current()) return;
         setFailedIds(failedList);
         toast(tr("account.favoritesRefreshed"), "ok", FAVORITE_REFRESH_TOAST_TAG);
       } else {
         const targets = [...favsRef.current];
         const targetSet = new Set(targets);
+        const visibleSlice = new Set(targets.slice(0, limitsRef.current.favVideo));
         let updatedShows = 0;
         let addedEpisodes = 0;
         const failedList: number[] = [];
+        let bufferedVideos: Record<number, Detail> = {};
+        let bufferedCount = 0;
+        let lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const flushUiVideos = (urgent: boolean) => {
+          if (bufferedCount === 0) return;
+          const patch = bufferedVideos;
+          bufferedVideos = {};
+          bufferedCount = 0;
+          lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+          const apply = () => setVideoCache((previous) => ({ ...previous, ...patch }));
+          if (urgent) apply();
+          else startTransition(apply);
+        };
         for (let offset = 0; offset < targets.length; offset += 6) {
           const batch = targets.slice(offset, offset + 6);
           const results = await Promise.allSettled(batch.map((id) => fetchVideoDetail(id)));
           if (!current()) return;
           const loaded: Record<number, Detail> = {};
+          let hasUncachedVisible = false;
           results.forEach((result, index) => {
             const id = batch[index];
             if (result.status === "fulfilled" && result.value) {
+              if (!viewVideoCacheRef.current[id] && visibleSlice.has(id)) hasUncachedVisible = true;
               loaded[id] = result.value;
+              bufferedVideos[id] = result.value;
+              bufferedCount += 1;
               videoLoadedAtRef.current.set(id, Date.now());
               refreshedFavorites.current.add(id);
               const before = beforeCounts.get(id) ?? 0;
@@ -377,16 +499,19 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             }
           });
           if (Object.keys(loaded).length > 0) {
-            setVideoCache((previous) => ({ ...previous, ...loaded }));
-            saveFavoriteSnapshot(snapshotScope, { videos: loaded }, keepSnapshot());
+            queueSnapshotPatch({ videos: loaded });
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            if (hasUncachedVisible) flushUiVideos(true);
+            else if (bufferedCount >= HYDRATE_UI_BATCH_SIZE || now - lastUiFlushAt >= HYDRATE_UI_FLUSH_MS) flushUiVideos(false);
           }
         }
+        flushUiVideos(true);
         if (continueId !== null && !targetSet.has(continueId)) {
           await refreshContinueOutsideTargets();
-          flushFavoriteSnapshot();
+          flushCoalescedSnapshot(true);
           if (!current()) return;
         } else {
-          flushFavoriteSnapshot();
+          flushCoalescedSnapshot(true);
         }
         setFailedIds(failedList);
         if (updatedShows > 0) {
@@ -442,10 +567,18 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       return;
     }
     syncFilterMenuPosition();
-    const onScrollOrResize = () => syncFilterMenuPosition();
-    window.addEventListener("scroll", onScrollOrResize, true);
-    window.addEventListener("resize", onScrollOrResize);
+    let rafId = 0;
+    const onScrollOrResize = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        syncFilterMenuPosition();
+      });
+    };
+    window.addEventListener("scroll", onScrollOrResize, { capture: true, passive: true });
+    window.addEventListener("resize", onScrollOrResize, { passive: true });
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       window.removeEventListener("scroll", onScrollOrResize, true);
       window.removeEventListener("resize", onScrollOrResize);
     };
@@ -515,10 +648,20 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     const shouldAnimate = animate && !reducedMotion && (prev > 0 || clamped > 0);
     if (indicator) {
       indicator.style.transition = shouldAnimate
-        ? `height ${PULL_SETTLE_MS}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease`
+        ? `transform ${PULL_SETTLE_MS}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease`
         : "none";
-      indicator.style.height = `${clamped}px`;
-      indicator.style.opacity = clamped > 0 ? String(Math.min(1, clamped / 28)) : "0";
+      if (clamped > 0) {
+        const indicatorY = Math.round(clamped / 2 + PULL_REFRESHING_HEIGHT / 2);
+        indicator.style.transform = `translate3d(0, ${indicatorY}px, 0)`;
+        indicator.style.opacity = String(Math.min(1, clamped / 28));
+      } else if (shouldAnimate) {
+        indicator.style.transform = "translate3d(0, 0, 0)";
+        indicator.style.opacity = "0";
+      } else {
+        indicator.style.transform = "";
+        indicator.style.opacity = "";
+        indicator.style.transition = "";
+      }
     }
     if (content) {
       content.style.transition = shouldAnimate
@@ -537,6 +680,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             target.style.transition = "";
           }
           if (pullIndicatorRef.current) {
+            pullIndicatorRef.current.style.transform = "";
+            pullIndicatorRef.current.style.opacity = "";
             pullIndicatorRef.current.style.transition = "";
           }
         }, PULL_SETTLE_MS + 20);
@@ -576,6 +721,24 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     let stage: "idle" | "pulling" | "ready" = "idle";
     let pointerWindowBound = false;
     let touchMoveBound = false;
+    let pullRafId = 0;
+    let pendingPull = 0;
+
+    const cancelPullFrame = () => {
+      if (pullRafId) {
+        window.cancelAnimationFrame(pullRafId);
+        pullRafId = 0;
+      }
+    };
+
+    const schedulePullVisual = (height: number) => {
+      pendingPull = height;
+      if (pullRafId) return;
+      pullRafId = window.requestAnimationFrame(() => {
+        pullRafId = 0;
+        applyPullVisual(pendingPull, false);
+      });
+    };
 
     const inRefreshRegion = (target: EventTarget | null) =>
       target instanceof Element
@@ -609,6 +772,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       activePointerId = null;
       currentPull = 0;
       armedHaptic = false;
+      cancelPullFrame();
       unbindWindowPointer();
       unbindTouchMove();
       applyPullVisual(0, animate);
@@ -627,6 +791,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       } else if (dy <= 0) {
         currentPull = 0;
         armedHaptic = false;
+        cancelPullFrame();
         applyPullVisual(0, false);
         setStage("idle");
         return;
@@ -641,7 +806,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           PULL_MAX_HEIGHT,
           PULL_MAX_HEIGHT * (1 - Math.exp(-(dy - threshold) / PULL_DAMPING_DISTANCE)),
         );
-        applyPullVisual(currentPull, false);
+        schedulePullVisual(currentPull);
         setStage(currentPull >= PULL_TRIGGER_HEIGHT ? "ready" : "pulling");
         if (currentPull >= PULL_TRIGGER_HEIGHT && !armedHaptic) {
           armedHaptic = true;
@@ -660,6 +825,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
       activePointerId = null;
       currentPull = 0;
       armedHaptic = false;
+      cancelPullFrame();
       unbindWindowPointer();
       unbindTouchMove();
       setStage("idle");
@@ -780,6 +946,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     window.addEventListener("blur", onInterrupt);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      cancelPullFrame();
       window.clearTimeout(suppressTimer);
       unbindWindowPointer();
       unbindTouchMove();
@@ -950,7 +1117,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         if (!mounted.current || accountGeneration() !== generation || networkRevision.current !== netRev || !detail) return;
         videoLoadedAtRef.current.set(id, Date.now());
         setVideoCache((previous) => ({ ...previous, [id]: detail }));
-        saveFavoriteSnapshot(snapshotScopeRef.current, { videos: { [id]: detail } }, keepSnapshot());
+        queueSnapshotPatch({ videos: { [id]: detail } });
       })
       .catch(() => { /* 保持简洁播放占位 */ });
   };
@@ -972,7 +1139,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         if (!alive || !mounted.current || accountGeneration() !== generation || networkRevision.current !== netRev || !detail) return;
         videoLoadedAtRef.current.set(continueWatchingId, Date.now());
         setVideoCache((previous) => ({ ...previous, [continueWatchingId]: detail }));
-        saveFavoriteSnapshot(snapshotScopeRef.current, { videos: { [continueWatchingId]: detail } }, keepSnapshot());
+        queueSnapshotPatch({ videos: { [continueWatchingId]: detail } });
       })
       .catch(() => {
         if (alive) continueHydrateFailedRef.current.add(continueWatchingId);
@@ -1005,55 +1172,106 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     const missing = showingPosts
       ? targetIds.filter(id => !postCacheRef.current[id])
       : targetIds.filter(id => !videoCacheRef.current[id] || (refreshFavorites && !refreshedFavorites.current.has(id)));
+    const generation = accountGeneration();
+    const netRev = networkRevision.current;
+    const canCommit = () => mounted.current && accountGeneration() === generation && networkRevision.current === netRev;
+    const visibleSlice = new Set(targetIds.slice(0, limitsRef.current[limitKey]));
     setFailedIds([]);
     if (!missing.length) { setLoading(false); return; }
     setLoading(true);
     if (showingPosts) {
       void (async () => {
         const failedList: number[] = [];
+        let bufferedPosts: Record<number, Post> = {};
+        let bufferedCount = 0;
+        let lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const flushUiPosts = (urgent: boolean) => {
+          if (bufferedCount === 0) return;
+          const patch = bufferedPosts;
+          bufferedPosts = {};
+          bufferedCount = 0;
+          lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+          const apply = () => setPostCache(previous => ({ ...previous, ...patch }));
+          if (urgent) apply();
+          else startTransition(apply);
+        };
         for (let offset = 0; offset < missing.length; offset += 6) {
           const batch = missing.slice(offset, offset + 6);
           const results = await Promise.allSettled(batch.map(id => api.post(id)));
-          if (!alive) return;
+          if (!alive) {
+            if (canCommit()) flushUiPosts(false);
+            return;
+          }
           const loaded: Record<number, Post> = {};
+          let hasUncachedVisible = false;
           results.forEach((result, index) => {
             const id = batch[index];
-            if (result.status === "fulfilled" && result.value) loaded[id] = result.value;
-            else if (!viewPostCacheRef.current[id]) failedList.push(id);
+            if (result.status === "fulfilled" && result.value) {
+              if (!viewPostCacheRef.current[id] && visibleSlice.has(id)) hasUncachedVisible = true;
+              loaded[id] = result.value;
+              bufferedPosts[id] = result.value;
+              bufferedCount += 1;
+            } else if (!viewPostCacheRef.current[id]) failedList.push(id);
           });
           if (Object.keys(loaded).length > 0) {
-            setPostCache(previous => ({ ...previous, ...loaded }));
-            saveFavoriteSnapshot(snapshotScope, { posts: loaded }, keepSnapshot());
+            queueSnapshotPatch({ posts: loaded });
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            if (hasUncachedVisible) flushUiPosts(true);
+            else if (bufferedCount >= HYDRATE_UI_BATCH_SIZE || now - lastUiFlushAt >= HYDRATE_UI_FLUSH_MS) flushUiPosts(false);
           }
         }
-        flushFavoriteSnapshot();
+        flushUiPosts(true);
+        flushCoalescedSnapshot(true);
         setFailedIds(failedList);
         setLoading(false);
       })();
     } else {
       void (async () => {
         const failedList: number[] = [];
-        // Keep existing cards visible while revalidating. Limit concurrent reads
-        // when returning to a list that had already loaded several pages.
+        let bufferedVideos: Record<number, Detail> = {};
+        let bufferedCount = 0;
+        let lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const flushUiVideos = (urgent: boolean) => {
+          if (bufferedCount === 0) return;
+          const patch = bufferedVideos;
+          bufferedVideos = {};
+          bufferedCount = 0;
+          lastUiFlushAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+          const apply = () => setVideoCache(previous => ({ ...previous, ...patch }));
+          if (urgent) apply();
+          else startTransition(apply);
+        };
+        // Keep existing cards visible while revalidating. Coalesce offscreen/revalidation
+        // batches into low-priority transitions and debounced snapshot writes to avoid stutter.
         for (let offset = 0; offset < missing.length; offset += 6) {
           const batch = missing.slice(offset, offset + 6);
           const results = await Promise.allSettled(batch.map(id => fetchVideoDetail(id)));
-          if (!alive) return;
+          if (!alive) {
+            if (canCommit()) flushUiVideos(false);
+            return;
+          }
           const loaded: Record<number, Detail> = {};
+          let hasUncachedVisible = false;
           results.forEach((result, index) => {
             const id = batch[index];
             if (result.status === "fulfilled" && result.value) {
+              if (!viewVideoCacheRef.current[id] && visibleSlice.has(id)) hasUncachedVisible = true;
               loaded[id] = result.value;
+              bufferedVideos[id] = result.value;
+              bufferedCount += 1;
               videoLoadedAtRef.current.set(id, Date.now());
               if (refreshFavorites) refreshedFavorites.current.add(id);
             } else if (!viewVideoCacheRef.current[id]) failedList.push(id);
           });
           if (Object.keys(loaded).length > 0) {
-            setVideoCache(previous => ({ ...previous, ...loaded }));
-            saveFavoriteSnapshot(snapshotScope, { videos: loaded }, keepSnapshot());
+            queueSnapshotPatch({ videos: loaded });
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            if (hasUncachedVisible) flushUiVideos(true);
+            else if (bufferedCount >= HYDRATE_UI_BATCH_SIZE || now - lastUiFlushAt >= HYDRATE_UI_FLUSH_MS) flushUiVideos(false);
           }
         }
-        flushFavoriteSnapshot();
+        flushUiVideos(true);
+        flushCoalescedSnapshot(true);
         setFailedIds(failedList);
         setLoading(false);
       })();
@@ -1091,12 +1309,75 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
     }
   };
 
-  const toggleSelection = (id: number) => {
+  const toggleSelection = useCallback((id: number) => {
     setSelectedIds(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
-  };
-  const beginSelection = (id: number) => {
+  }, []);
+  const beginSelection = useCallback((id: number) => {
     setSelectedIds(current => current.includes(id) ? current : [...current, id]);
+  }, []);
+  const cardActionsRef = useRef({
+    selectionMode,
+    blockReason,
+    viewPostCache,
+    viewVideoCache,
+    ids,
+    tab,
+    favEpCounts,
+    historyById,
+    ackFavoriteEpisodes,
+    push,
+  });
+  cardActionsRef.current = {
+    selectionMode,
+    blockReason,
+    viewPostCache,
+    viewVideoCache,
+    ids,
+    tab,
+    favEpCounts,
+    historyById,
+    ackFavoriteEpisodes,
+    push,
   };
+  const handleOpenPostCard = useCallback((id: number) => {
+    const state = cardActionsRef.current;
+    if (state.selectionMode) { toggleSelection(id); return; }
+    const post = state.viewPostCache[id];
+    const reason = post ? state.blockReason(post.tags) : null;
+    if (reason) setBlockedPrompt({ id, kind: "post", reason, removableFav: true });
+    else state.push({ kind: "post", id });
+  }, [toggleSelection]);
+  const handleOpenVideoCard = useCallback((id: number) => {
+    const state = cardActionsRef.current;
+    if (state.selectionMode) { toggleSelection(id); return; }
+    const card = state.viewVideoCache[id];
+    if (!card) return;
+    const reason = state.blockReason(card.tags);
+    if (reason) {
+      setBlockedPrompt({ id, kind: "video", reason, removableFav: state.tab === "fav" });
+      return;
+    }
+    const progress = state.historyById.get(id);
+    const latestCount = detailEpisodeCount(card);
+    const unwatchedNew = state.tab === "fav" ? unwatchedNewEpisodes(card, progress, state.favEpCounts[id]) : 0;
+    if (state.tab === "fav" && unwatchedNew > 0 && latestCount > 0 && (progress?.ep ?? 0) < (state.favEpCounts[id] ?? latestCount)) {
+      state.ackFavoriteEpisodes(id, latestCount);
+    }
+    const playableIds = state.ids.filter(itemId => {
+      const cached = state.viewVideoCache[itemId];
+      return !cached || !state.blockReason(cached.tags);
+    });
+    const targetIndex = Math.max(0, playableIds.indexOf(id));
+    const resume = resolveResumeTarget(card, progress);
+    state.push({
+      kind: "feed",
+      videoIds: playableIds,
+      index: targetIndex,
+      title: state.tab === "fav" ? tr("account.favorites") : tr("account.watchHistory"),
+      startEp: resume.startEp,
+      startTime: resume.startTime,
+    });
+  }, [toggleSelection]);
   const exitSelectionMode = () => {
     setManaging(false);
     setSelectedIds([]);
@@ -1422,7 +1703,8 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             role={pullRefreshing || pullStage !== "idle" ? "status" : undefined}
             aria-hidden={!(pullRefreshing || pullStage !== "idle") || undefined}
             data-favorite-pull-indicator=""
-            className="pointer-events-none absolute inset-x-0 top-0 h-0 opacity-0 flex items-center justify-center gap-2 text-[12px] text-mut overflow-hidden"
+            className="pointer-events-none absolute inset-x-0 opacity-0 flex items-center justify-center gap-2 text-[12px] text-mut overflow-hidden"
+            style={{ height: PULL_REFRESHING_HEIGHT, top: -PULL_REFRESHING_HEIGHT }}
           >
             {pullRefreshing
               ? <Loader className="w-4 h-4" />
@@ -1747,7 +2029,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
           <span role="status" className="mt-1 shrink-0 block text-[12px] text-mut">{tr("account.loadingFavorites")}</span>
         )}
 
-        {selectionMode && <div role="region" aria-label={tr("common.batchManage")} className="sticky top-0 z-20 -mx-[var(--ios-page-inset)] mt-2 shrink-0 flex flex-wrap items-center gap-x-2 gap-y-2 border-b border-[var(--ios-edge)] bg-bg/95 px-[var(--ios-page-inset)] py-2 text-[13px] backdrop-blur">
+        {selectionMode && <div role="region" aria-label={tr("common.batchManage")} className="sticky top-0 z-20 -mx-[var(--ios-page-inset)] mt-2 shrink-0 flex flex-wrap items-center gap-x-2 gap-y-2 border-b border-[var(--ios-edge)] bg-bg px-[var(--ios-page-inset)] py-2 text-[13px]">
           <span className="font-semibold text-on tabular-nums min-w-0">{tr("account.selected", selectedIds.length)}</span>
           <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 min-w-0">
             <Button disabled={allSelected || !ids.length} className="min-h-11 px-2 text-primary disabled:opacity-40" onClick={selectAll}>{tr("common.selectAll")}</Button>
@@ -1770,14 +2052,10 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
             <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
               {postCards.map((p) => {
                 const reason = blockReason(p.tags);
-                return <MediaCard key={p.id} blockedReason={reason} title={p.title} cover={p.cover} coverFallbacks={p.cover_fallbacks}
+                return <MediaCard key={p.id} itemId={p.id} blockedReason={reason} title={p.title} cover={p.cover} coverFallbacks={p.cover_fallbacks}
                   subtitle={p.tags?.slice(0, 2).join(" · ") || tr("common.views", fmt(p.hot))}
-                  selectionMode={selectionMode} selected={selectedSet.has(p.id)} onLongPress={() => beginSelection(p.id)}
-                  onOpen={() => {
-                    if (selectionMode) { toggleSelection(p.id); return; }
-                    if (reason) setBlockedPrompt({ id: p.id, kind: "post", reason, removableFav: true });
-                    else push({ kind: "post", id: p.id });
-                  }} />;
+                  selectionMode={selectionMode} selected={selectedSet.has(p.id)} onLongPressId={beginSelection}
+                  onOpenId={handleOpenPostCard} />;
               })}
             </div>
           ) : !showingPosts && videoCards.length ? (
@@ -1786,38 +2064,18 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
                 const progress = progressOf(c.id);
                 const reason = blockReason(c.tags);
                 const latestCount = detailEpisodeCount(c);
-                const unwatchedNew = tab === "fav" ? unwatchedNewEpisodes(c, progress, favEpCounts[c.id]) : 0;
                 const unwatchedLeft = tab === "fav" ? favoriteUnwatchedCount(c.id, c) : 0;
                 const tagLine = c.tags?.slice(0, 2).join(" · ");
                 const episodeTotal = latestCount || c.episode_count;
                 const cardBadge = tab === "fav" && favFilter === "watching"
                   ? tr("account.unwatchedEps", unwatchedLeft)
                   : c.is_finished ? tr("account.allEps", episodeTotal) : tr("account.updatedToEp", episodeTotal);
-                return <MediaCard key={c.id} blockedReason={reason} title={c.title} cover={c.cover} coverFallbacks={c.cover_fallbacks} score={c.score}
+                return <MediaCard key={c.id} itemId={c.id} blockedReason={reason} title={c.title} cover={c.cover} coverFallbacks={c.cover_fallbacks} score={c.score}
                   badge={cardBadge} badgeTone={tab === "fav" && favFilter === "watching" ? "update" : "default"}
                   subtitle={tagLine}
                   progress={formatWatchProgress(progress, latestCount, c.is_finished)}
-                  selectionMode={selectionMode} selected={selectedSet.has(c.id)} onLongPress={() => beginSelection(c.id)}
-                  onOpen={() => {
-                    if (selectionMode) { toggleSelection(c.id); return; }
-                    if (reason) {
-                      setBlockedPrompt({ id: c.id, kind: "video", reason, removableFav: tab === "fav" });
-                      return;
-                    }
-                    if (tab === "fav" && unwatchedNew > 0 && latestCount > 0 && (progress?.ep ?? 0) < (favEpCounts[c.id] ?? latestCount)) {
-                      ackFavoriteEpisodes(c.id, latestCount);
-                    }
-                    const playableIds = ids.filter(id => {
-                      const cached = viewVideoCache[id];
-                      return !cached || !blockReason(cached.tags);
-                    });
-                    const targetIndex = Math.max(0, playableIds.indexOf(c.id));
-                    const resume = resolveResumeTarget(c, progress);
-                    push({
-                      kind: "feed", videoIds: playableIds, index: targetIndex,
-                      title: tab === "fav" ? tr("account.favorites") : tr("account.watchHistory"), startEp: resume.startEp, startTime: resume.startTime,
-                    });
-                  }} />;
+                  selectionMode={selectionMode} selected={selectedSet.has(c.id)} onLongPressId={beginSelection}
+                  onOpenId={handleOpenVideoCard} />;
               })}
             </div>
           ) : localFilterEmpty ? (

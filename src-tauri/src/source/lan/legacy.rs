@@ -165,11 +165,11 @@ textarea:focus{{border-color:#26c6da}}
 <script>
 const I={{
   'zh-CN':{{file:'文件',ph:'链接 / hghubx-src:// 口令 / JSON',go:'推送',ing:'推送中…',ok:'已导入 ',fail:'失败',
-    e:{{'error.lanEmptyContent':'内容为空','error.lanBodyTooLarge':'内容超过 512 KB','error.sourceSizeLimitExceeded':'视频源体积超出限制（最大 512 KB）','error.sourceInputEmpty':'请输入视频源口令、JSON 内容或 HTTPS 链接','error.sourceUnrecognizedFormat':'无法识别的视频源格式','error.sourceShareCodeInvalidBase64':'分享口令编码无效','error.sourceShareCodeDecompressFailed':'分享口令解压失败，请确认复制完整','error.sourceSubscriptionNotSupportedDirect':'这是订阅清单，请在手机/电脑端导入后再同步到电视','SOURCE_IMPORT_HTML_PAGE':'该链接返回的是网页而非视频源文件'}}}},
+    e:{{'error.lanEmptyContent':'内容为空','error.lanBodyTooLarge':'内容超过 2 MB','error.sourceSizeLimitExceeded':'视频源体积超出限制（最大 2 MB）','error.sourceInputEmpty':'请输入视频源口令、JSON 内容或 HTTPS 链接','error.sourceUnrecognizedFormat':'无法识别的视频源格式','error.sourceShareCodeInvalidBase64':'分享口令编码无效','error.sourceShareCodeDecompressFailed':'分享口令解压失败，请确认复制完整','error.sourceSubscriptionNotSupportedDirect':'这是订阅清单，请在手机/电脑端导入后再同步到电视','SOURCE_IMPORT_HTML_PAGE':'该链接返回的是网页而非视频源文件'}}}},
   'zh-TW':{{file:'檔案',ph:'連結 / hghubx-src:// 口令 / JSON',go:'推送',ing:'推送中…',ok:'已匯入 ',fail:'失敗',
-    e:{{'error.lanEmptyContent':'內容為空','error.lanBodyTooLarge':'內容超過 512 KB','error.sourceSizeLimitExceeded':'影片來源大小超出限制（最大 512 KB）','error.sourceInputEmpty':'請輸入影片來源口令、JSON 內容或 HTTPS 連結','error.sourceUnrecognizedFormat':'無法識別的影片來源格式','error.sourceShareCodeInvalidBase64':'分享口令編碼無效','error.sourceShareCodeDecompressFailed':'分享口令解壓失敗，請確認複製完整','error.sourceSubscriptionNotSupportedDirect':'這是訂閱清單，請在手機/電腦端匯入後再同步到電視','SOURCE_IMPORT_HTML_PAGE':'該連結回傳的是網頁而非影片來源檔案'}}}},
+    e:{{'error.lanEmptyContent':'內容為空','error.lanBodyTooLarge':'內容超過 2 MB','error.sourceSizeLimitExceeded':'影片來源大小超出限制（最大 2 MB）','error.sourceInputEmpty':'請輸入影片來源口令、JSON 內容或 HTTPS 連結','error.sourceUnrecognizedFormat':'無法識別的影片來源格式','error.sourceShareCodeInvalidBase64':'分享口令編碼無效','error.sourceShareCodeDecompressFailed':'分享口令解壓失敗，請確認複製完整','error.sourceSubscriptionNotSupportedDirect':'這是訂閱清單，請在手機/電腦端匯入後再同步到電視','SOURCE_IMPORT_HTML_PAGE':'該連結回傳的是網頁而非影片來源檔案'}}}},
   en:{{file:'File',ph:'URL / hghubx-src:// code / JSON',go:'Push',ing:'Pushing…',ok:'Imported ',fail:'Failed',
-    e:{{'error.lanEmptyContent':'Content is empty','error.lanBodyTooLarge':'Payload exceeds 512 KB','error.sourceSizeLimitExceeded':'Source size exceeds limit (max 512 KB)','error.sourceInputEmpty':'Enter a source code, JSON, or HTTPS URL','error.sourceUnrecognizedFormat':'Unrecognized source format','error.sourceShareCodeInvalidBase64':'Invalid share code encoding','error.sourceShareCodeDecompressFailed':'Failed to decompress share code','error.sourceSubscriptionNotSupportedDirect':'Subscription lists cannot be imported directly here; import on mobile/desktop first','SOURCE_IMPORT_HTML_PAGE':'URL returned a web page instead of a source file'}}}}
+    e:{{'error.lanEmptyContent':'Content is empty','error.lanBodyTooLarge':'Payload exceeds 2 MB','error.sourceSizeLimitExceeded':'Source size exceeds limit (max 2 MB)','error.sourceInputEmpty':'Enter a source code, JSON, or HTTPS URL','error.sourceUnrecognizedFormat':'Unrecognized source format','error.sourceShareCodeInvalidBase64':'Invalid share code encoding','error.sourceShareCodeDecompressFailed':'Failed to decompress share code','error.sourceSubscriptionNotSupportedDirect':'Subscription lists cannot be imported directly here; import on mobile/desktop first','SOURCE_IMPORT_HTML_PAGE':'URL returned a web page instead of a source file'}}}}
 }};
 const rl=(navigator.language||'en').toLowerCase(),lg=/^zh-(?:tw|hk|mo|hant)/.test(rl)?'zh-TW':rl.startsWith('zh')?'zh-CN':'en',L=I[lg];
 document.documentElement.lang=lg;
@@ -687,10 +687,14 @@ pub async fn tv_peer_start(
 }
 
 #[tauri::command]
-pub fn tv_peer_update_snapshot(snapshot: TvSyncData) -> Result<(), String> {
-    let rt = global_runtime();
-    let clean = sanitize_legacy_sync_data(snapshot, &rt.source_store);
-    rt.set_legacy_tv_snapshot(clean);
+pub async fn tv_peer_update_snapshot(snapshot: TvSyncData) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let rt = global_runtime();
+        let clean = sanitize_legacy_sync_data(snapshot, &rt.source_store);
+        rt.set_legacy_tv_snapshot(clean);
+    })
+    .await
+    .map_err(|e| crate::i18n_err::fmt1("error.lanPeerSaveFailed", e.to_string()))?;
     Ok(())
 }
 
@@ -823,8 +827,10 @@ pub fn tv_peer_list() -> Vec<PairedPeerSummary> {
 }
 
 #[tauri::command]
-pub fn tv_peer_remove(pair_id: String) -> Result<Vec<PairedPeerSummary>, String> {
-    peer_store_arc().remove(&pair_id)
+pub async fn tv_peer_remove(pair_id: String) -> Result<Vec<PairedPeerSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || peer_store_arc().remove(&pair_id))
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.lanPeerSaveFailed", e.to_string()))?
 }
 
 fn validate_lan_push_target(raw: &str) -> Result<(Ipv4Addr, u16, String), String> {

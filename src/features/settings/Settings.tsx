@@ -3,7 +3,7 @@ import { Loader } from "../../shared/ui/ios/effects";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, APP_VERSION, hostOf, isMobile, isPictureEnhanceSupported, logLine, platform, type CacheStatsReport } from "../../shared/api/api";
 import { formatUserError } from "../../shared/api/errorFormat";
-import { useAccount, useHistory, useNavigation, usePreferences, useSourceState, useToast } from "../../shared/model/store";
+import { useAccount, useHistory, useNavigationStack, usePreferences, useSourceState, useToast } from "../../shared/model/store";
 import { clearFavoriteSnapshots } from "../../shared/model/favoriteDetailCache";
 import { ConfirmDialog, DialogHeader, Empty, Modal, Toggle } from "../../shared/ui/ui";
 import { LocalSearchInput } from "../../shared/ui/LocalSearchInput";
@@ -22,16 +22,25 @@ import { clearPlaybackLog, exportPlaybackLog, formatLogSize, initPlaybackLog, LO
 import { formatNetDiag, shortVerdict } from "../../shared/diagnostics/netDiagReport";
 import { copyText } from "../../shared/lib/clipboard";
 import { HAPTIC_LEVELS, setHapticLevel, triggerHaptic, useHapticLevel, type HapticLevel } from "../../shared/lib/haptics";
+import {
+  DYNAMIC_COLOR_SPECS,
+  DYNAMIC_COLOR_STYLES,
+  type DynamicColorSpec,
+  type DynamicColorStyle,
+} from "../../shared/lib/dynamicColor";
 import { isAmbientGlowSupported } from "../playback/AmbientGlow";
 import { isBalanceVolumeSupported } from "../playback/balanceVolume";
+import { requestAndroidNotificationPermission } from "../playback/mediaSession";
+import { isNativePipSupported } from "../playback/nativePip";
 import { PictureEnhanceSetting } from "../playback/PictureEnhanceSetting";
 import SkipIntroOutroSetting from "./SkipIntroOutroSetting";
 import IdleControlsSetting from "./IdleControlsSetting";
 import PlaybackControlSettings from "./PlaybackControlSettings";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
-import { IBack, IBoltF, IBroom, IChevR, ICompress, IFileText, IFilm, IFilter, IGlobe, IHeart, IHome, IInfo, ILayers, ILink, ILockF, IMoon, IRefresh, ISearch, ISettings, IShare, ISpark, ISun, IVol, IVolMute } from "../../shared/ui/icons";
+import { IBack, IBoltF, IBroom, IChevR, ICompress, IDesignSpec, IFileText, IFilm, IFilter, IGlobe, IHeadphones, IHeart, IHome, IInfo, ILayers, ILink, ILockF, IMoon, IPalette, IPip, IRefresh, ISearch, ISettings, IShare, ISpark, ISun, ISwatchBook, IVol, IVolMute } from "../../shared/ui/icons";
 import { formatLocaleOptionSummary, N_, tr, trDynamic, useLocaleCatalog } from "../../shared/i18n";
 import LanguageSettings from "./LanguageSettings";
+import { SourceSelect } from "./SourceSelect";
 import { matchSettingGroups, SETTING_GROUP_TITLES, type SettingGroup } from "./settingsSearch";
 
 const LinePicker = lazy(() => import("./LinePicker"));
@@ -39,6 +48,12 @@ const ProxySettings = lazy(() => import("./ProxySettings"));
 const SourceManager = lazy(() => import("./SourceManager"));
 
 const CACHE_LIMIT_TIERS = [128, 256, 512, 1024, 0] as const;
+const DYNAMIC_COLOR_STYLE_GROUPS = [{
+  options: DYNAMIC_COLOR_STYLES.map((style) => ({ value: style, label: style })),
+}] as const;
+const DYNAMIC_COLOR_SPEC_GROUPS = [{
+  options: DYNAMIC_COLOR_SPECS.map((spec) => ({ value: spec, label: spec })),
+}] as const;
 
 function useDelayedUnmount(open: boolean): boolean {
   const [rendered, setRendered] = useState(open);
@@ -110,15 +125,19 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
   const hapticLevel = useHapticLevel();
   const {
     theme, themePreference, setTheme,
+    androidUiStyle, androidUiStyleSupported, setAndroidUiStyle,
+    dynamicColor, dynamicColorSupported, setDynamicColor,
+    dynamicColorStyle, setDynamicColorStyle,
+    dynamicColorSpec, setDynamicColorSpec,
     muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, balanceVolume, setBalanceVolume,
     startupTab, setStartupTab, ambientGlow, setAmbientGlow, skipIntroSecs, skipOutroSecs,
-    hiddenPlaybackButtons, oledGuard, setOledGuard,
+    hiddenPlaybackButtons, oledGuard, setOledGuard, backgroundPlay, setBackgroundPlay, autoPip, setAutoPip,
     strictSecurity, strictSecurityReady, securityPending, setStrictSecurity,
   } = usePreferences();
   const { favs } = useAccount();
   const history = useHistory(true);
   const { capabilities, activeSource } = useSourceState();
-  const { stack } = useNavigation();
+  const { stack } = useNavigationStack();
   const toast = useToast();
   const { preferences: contentPrefs } = useContentPreferences();
   const [scrolled, setScrolled] = useState(false);
@@ -310,11 +329,20 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
 
   const showBack = Boolean(onBack) || isMobile || stack.length > 1;
   const themeSummary = themePreference === "system" ? tr("settings.auto") : theme === "dark" ? tr("settings.dark") : tr("settings.light");
+  const uiStyleSummary = androidUiStyleSupported
+    ? (androidUiStyle === "classic" ? tr("settings.uiStyleClassic") : tr("settings.uiStyleMd3"))
+    : undefined;
   const startupTabLabel = startupTabs.find(([value]) => value === startupTab)?.[1];
-  const generalSummary = [themeSummary, startupTabLabel].filter(Boolean).join(" · ");
+  const generalSummary = [themeSummary, uiStyleSummary, startupTabLabel].filter(Boolean).join(" · ");
   const languageSummary = formatLocaleOptionSummary(localeCatalog.activeMeta);
+  const hasPictureEnhance = isPictureEnhanceSupported();
+  const hasAmbientGlow = isAmbientGlowSupported();
+  const hasBalanceVolume = isBalanceVolumeSupported();
+  const hasAutoPip = isNativePipSupported();
   const playbackSummary = [
     preferHevc && tr("feed.preferHd"),
+    backgroundPlay && tr("settings.backgroundPlay"),
+    autoPip && hasAutoPip && tr("settings.autoPip"),
     skipIntroSecs > 0 && tr("settings.introS", skipIntroSecs),
     skipOutroSecs > 0 && tr("settings.outroS", skipOutroSecs),
   ].filter(Boolean).join(" · ");
@@ -340,13 +368,10 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
   const aboutSummary = appUpdate?.has_update ? tr("common.newVersionV", appUpdate.latest) : `v${APP_VERSION}`;
   const controlsSummary = hiddenPlaybackButtons.length > 0 ? tr("settings.hidden", hiddenPlaybackButtons.length) : tr("settings.allShown");
 
-  const hasPictureEnhance = isPictureEnhanceSupported();
-  const hasAmbientGlow = isAmbientGlowSupported();
-  const hasBalanceVolume = isBalanceVolumeSupported();
   const visibleGroups = useMemo(
     () => matchSettingGroups(
       normalizedSearch,
-      { isMobile, hasLines: capabilities.lines, hasPictureEnhance, hasAmbientGlow, hasBalanceVolume },
+      { isMobile, hasLines: capabilities.lines, hasPictureEnhance, hasAmbientGlow, hasBalanceVolume, hasUiStyle: androidUiStyleSupported, hasDynamicColor: dynamicColorSupported, hasAutoPip },
       {
         general: generalSummary,
         language: languageSummary,
@@ -364,7 +389,7 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
     // locale/catalog triggers recomputation when switching language or refreshing pack names
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      normalizedSearch, locale, localeCatalog.installed, localeCatalog.registry, capabilities.lines, hasPictureEnhance, hasAmbientGlow, hasBalanceVolume,
+      normalizedSearch, locale, localeCatalog.installed, localeCatalog.registry, capabilities.lines, hasPictureEnhance, hasAmbientGlow, hasBalanceVolume, androidUiStyleSupported, dynamicColorSupported, hasAutoPip,
       generalSummary, languageSummary, playbackSummary, controlsSummary, contentSummary, sourceSummary, lanSummary, networkSummary, dataSummary, diagSummary, aboutSummary,
     ],
   );
@@ -583,6 +608,73 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
                 ))}
               </SegmentedControl>
             </div>
+            {androidUiStyleSupported && (
+              <div className="ios-appearance-row items-center">
+                <span className="ios-setting-icon"><ILayers size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] text-on">{tr("settings.uiStyle")}</div>
+                </div>
+                <SegmentedControl
+                  className="ios-appearance-picker"
+                  aria-label={tr("settings.uiStyle")}
+                  activeIndex={(["md3", "classic"] as const).indexOf(androidUiStyle)}
+                >
+                  {([
+                    ["md3", tr("settings.uiStyleMd3")],
+                    ["classic", tr("settings.uiStyleClassic")],
+                  ] as const).map(([value, label]) => (
+                    <Button
+                      key={value}
+                      type="button"
+                      aria-pressed={androidUiStyle === value}
+                      onClick={() => setAndroidUiStyle(value)}
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </SegmentedControl>
+              </div>
+            )}
+            {dynamicColorSupported && <div className="ios-settings-row">
+              <span className="ios-setting-icon"><IPalette size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("settings.dynamicColor")}</div>
+                <div className="text-[12px] text-mut">{tr("settings.dynamicColorDesc")}</div>
+              </div>
+              <Toggle desktop on={dynamicColor} onChange={setDynamicColor} label={tr("settings.dynamicColor")} />
+            </div>}
+            {dynamicColorSupported && dynamicColor && <>
+              <div className="ios-settings-row">
+                <span className="ios-setting-icon"><ISwatchBook size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] text-on">{tr("settings.dynamicColorStyle")}</div>
+                </div>
+                <SourceSelect
+                  inline
+                  mode="menu"
+                  align="end"
+                  label={tr("settings.dynamicColorStyle")}
+                  value={dynamicColorStyle}
+                  groups={DYNAMIC_COLOR_STYLE_GROUPS}
+                  onChange={(next) => setDynamicColorStyle(next as DynamicColorStyle)}
+                />
+              </div>
+              <div className="ios-settings-row">
+                <span className="ios-setting-icon"><IDesignSpec size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[14px] text-on">{tr("settings.dynamicColorSpec")}</div>
+                </div>
+                <SourceSelect
+                  inline
+                  mode="menu"
+                  align="end"
+                  label={tr("settings.dynamicColorSpec")}
+                  value={dynamicColorSpec}
+                  groups={DYNAMIC_COLOR_SPEC_GROUPS}
+                  onChange={(next) => setDynamicColorSpec(next as DynamicColorSpec)}
+                />
+              </div>
+            </>}
             {isMobile && <div className="ios-settings-row flex-wrap">
               <span className="ios-setting-icon"><IBoltF size={16} /></span>
               <div className="flex-1 min-w-0">
@@ -641,6 +733,30 @@ export default function Settings({ onBack, wide, initialSection }: { onBack?: ()
               </div>
               <Toggle desktop on={preferHevc} onChange={setPreferHevc} label={tr("feed.preferHd")} />
             </div>
+            <div className="ios-settings-row">
+              <span className="ios-setting-icon"><IHeadphones size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("settings.backgroundPlay")}</div>
+                <div className="text-[12px] text-mut">{tr("settings.backgroundPlayDesc")}</div>
+              </div>
+              <Toggle
+                desktop
+                on={backgroundPlay}
+                onChange={(next) => {
+                  setBackgroundPlay(next);
+                  if (next) requestAndroidNotificationPermission();
+                }}
+                label={tr("settings.backgroundPlay")}
+              />
+            </div>
+            {hasAutoPip && <div className="ios-settings-row">
+              <span className="ios-setting-icon"><IPip size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] text-on">{tr("settings.autoPip")}</div>
+                <div className="text-[12px] text-mut">{tr("settings.autoPipDesc")}</div>
+              </div>
+              <Toggle desktop on={autoPip} onChange={setAutoPip} label={tr("settings.autoPip")} />
+            </div>}
             {isPictureEnhanceSupported() && <PictureEnhanceSetting />}
             {isAmbientGlowSupported() && <div className="ios-settings-row">
               <span className="ios-setting-icon"><ISun size={16} /></span>

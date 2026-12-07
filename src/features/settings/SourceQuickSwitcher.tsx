@@ -94,10 +94,12 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
     void load(true);
     window.addEventListener("hg:source-changed", onSourceChanged);
     window.addEventListener("storage", onStorage);
+    window.addEventListener("hg:source-org-changed", refreshOrg);
     return () => {
       loadSeqRef.current += 1;
       window.removeEventListener("hg:source-changed", onSourceChanged);
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener("hg:source-org-changed", refreshOrg);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, load]);
@@ -198,7 +200,7 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
       ) : (
         <>
           {(error || showDiscovery) && (
-            <div className="shrink-0 px-4 pt-3 pb-3 space-y-2.5">
+            <div className="shrink-0 px-4 pt-3 pb-1.5 space-y-2.5">
               {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
               {showDiscovery && (
                 <>
@@ -249,7 +251,7 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
             </div>
           )}
           {orderedSources.length === 0 ? (
-            <div className={`px-4 ${error || showDiscovery ? "" : "pt-3 "}pb-1`}>
+            <div className={`px-4 ${error || showDiscovery ? "pt-1.5 " : "pt-3 "}pb-2`}>
               <Surface className="rounded-(--r-md) bg-s2 p-4 text-center text-[13px] text-mut">
                 {tr("settings.noMatchingSourcesFound")}
               </Surface>
@@ -259,7 +261,7 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
               role="radiogroup"
               aria-label={tr("common.switchSource")}
               onKeyDown={onRadioGroupKeyDown}
-              className={`flex-1 min-h-0 scroll-y overflow-y-auto px-4 ${error || showDiscovery ? "" : "pt-3 "}pb-1 space-y-1.5`}
+              className={`flex-1 min-h-0 scroll-y overflow-y-auto px-4 ${error || showDiscovery ? "pt-1.5 " : "pt-3 "}pb-2 space-y-1.5`}
             >
               {orderedSources.map((src) => {
                 const entry = organizationEntry(organization, src.id);
@@ -342,7 +344,7 @@ export default function SourceQuickSwitcher({ open, onClose, onManage }: {
         </>
       )}
 
-      <div className="shrink-0 px-4 pt-3 pb-4">
+      <div className="shrink-0 px-4 pt-2 pb-4">
         <Button
           type="button"
           variant="secondary"

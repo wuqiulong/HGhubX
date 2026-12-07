@@ -7,6 +7,7 @@ import { runBack, subscribeNativeBack, syncOhosBackIntercept, useHasBackConsumer
 import { useEdgeSwipeBack } from "../shared/ui/hooks/useEdgeSwipeBack";
 import { usePendingDeepLink } from "../shared/lib/deepLink";
 import { usePendingSourceFile, type PendingSourceFile } from "../shared/lib/sourceFileImport";
+import { LiveSourceTransferProgress, SourceTransferSpinner } from "../shared/ui/SourceTransferProgressCard";
 import { AppProvider, usePreferences, useSourceState, useToast } from "../shared/model/store";
 import { checkAppUpdateInBackground, useAppUpdateDialog } from "../shared/model/appUpdater";
 import { watchUpdateChecks } from "../shared/lib/updateSchedule";
@@ -14,10 +15,11 @@ import { formatI18nList, formatNamedError, N_, tr, useLocale } from "../shared/i
 import { Button } from "../shared/ui/ios/controls";
 import { DialogHeader, Modal, ToastHost } from "../shared/ui/ui";
 import ErrorBoundary from "../shared/ui/ErrorBoundary";
-import QuickLanguageBar from "../shared/ui/QuickLanguageBar";
 import { initAutoLine } from "../shared/network/autoLine";
-import { DesktopWindowBar, ResizeHandles } from "./shell/DesktopChrome";
 
+const DesktopWindowBar = lazy(() => import("./shell/DesktopWindowBar").then((module) => ({ default: module.DesktopWindowBar })));
+const ResizeHandles = lazy(() => import("./shell/ResizeHandles"));
+const QuickLanguageBar = lazy(() => import("../shared/ui/QuickLanguageBar"));
 const Settings = lazy(() => import("../features/settings/Settings"));
 const SourceOnboarding = lazy(() => import("./startup/SourceOnboarding"));
 const SubscriptionPicker = lazy(() => import("../features/settings/SubscriptionPicker"));
@@ -45,9 +47,19 @@ function preSourceShellStyle(): CSSProperties | undefined {
 
 type ImportRequest = { kind: "link"; input: string } | { kind: "file"; file: PendingSourceFile };
 
-function DeepLinkImportPrompt({ onImported }: { onImported: () => void }) {
-  const [link, clearLink] = usePendingDeepLink();
-  const [file, clearFile] = usePendingSourceFile();
+function DeepLinkImportPrompt({
+  link,
+  clearLink,
+  file,
+  clearFile,
+  onImported,
+}: {
+  link: string | null;
+  clearLink: () => void;
+  file: PendingSourceFile | null;
+  clearFile: (id: string) => void;
+  onImported: () => void;
+}) {
   const [request, setRequest] = useState<ImportRequest | null>(null);
   useEffect(() => {
     if (request) return;
@@ -76,6 +88,7 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
 }) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [showImporting, setShowImporting] = useState(false);
   const [error, setError] = useState("");
   const [subscription, setSubscription] = useState<SubscriptionPreview | null>(null);
   const busyRef = useRef(false);
@@ -86,21 +99,48 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
     : file.error === "empty" ? tr("app.theSourceFileIsEmpty")
     : file.error === "invalid_json" ? tr("app.theFileIsNotAValid")
     : tr("app.failedToReadFile");
-  const autoFile = Boolean(file && !readError && input);
+  const canImportFile = Boolean(file && !readError && (file.hasPayload || input));
+  const autoFile = canImportFile;
   const close = useCallback(() => {
     setSubscription(null);
     setError("");
     onClose();
   }, [onClose]);
   const confirmImport = useCallback(async () => {
-    if (busyRef.current || readError || !input) return;
+    if (busyRef.current || readError || (!file?.hasPayload && !input)) return;
     busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      const res = await api.sourceResolveImport(input, true);
+      const res = file?.hasPayload
+        ? await api.sourceResolveFileImport(file.id, true)
+        : await api.sourceResolveImport(input, true);
       if (res.kind === "subscription") {
         setSubscription(res.preview);
+        return;
+      }
+      if (res.kind === "bundleImported") {
+        const failedNote = res.failed.length > 0
+          ? tr(
+              "app.sitesFailedToImport",
+              res.failed.length,
+              formatI18nList(res.failed.map((f) => formatNamedError(f.name, formatSourceImportError(f.error).message))),
+            )
+          : "";
+        if (!res.imported.length) {
+          setError(failedNote || tr("common.failed"));
+          return;
+        }
+        close();
+        window.dispatchEvent(new CustomEvent("hg:line-changed"));
+        window.dispatchEvent(new CustomEvent("hg:source-changed"));
+        toast(
+          res.failed.length > 0
+            ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
+            : tr("app.importedVideoSources", res.imported.length),
+          res.failed.length > 0 ? "info" : "ok",
+        );
+        onImported();
         return;
       }
       close();
@@ -114,12 +154,20 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
       busyRef.current = false;
       setBusy(false);
     }
-  }, [readError, input, close, toast, onImported]);
+  }, [readError, file, input, close, toast, onImported]);
   useEffect(() => {
     if (!autoFile || autoStartedRef.current) return;
     autoStartedRef.current = true;
     void confirmImport();
   }, [autoFile, confirmImport]);
+  useEffect(() => {
+    if (!autoFile || !busy || subscription || error) {
+      setShowImporting(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setShowImporting(true), 200);
+    return () => window.clearTimeout(timer);
+  }, [autoFile, busy, subscription, error]);
   const confirmSubscription = async (items: SubscriptionSiteInput[]) => {
     if (busyRef.current || !items.length) return;
     busyRef.current = true;
@@ -156,13 +204,14 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
     }
   };
 
-  if (autoFile && !subscription && !error) return null;
+  if (autoFile && !subscription && !error && !showImporting) return null;
 
   return (
     <Modal open onClose={() => { if (!busy) close(); }} label={tr("common.importSource")} width={subscription ? 480 : 420} dismissible={!busy}>
       {subscription ? (
         <div className="p-4 space-y-3">
           {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
+          <LiveSourceTransferProgress kind="import" active={busy} />
           <Suspense fallback={null}>
             <SubscriptionPicker
               preview={subscription}
@@ -187,11 +236,17 @@ function SourceImportPrompt({ input, file, onClose, onImported }: {
             </div>
             {readError && <p role="alert" className="text-[12px] text-danger break-words">{readError}</p>}
             {error && <p role="alert" className="text-[12px] text-danger break-words">{error}</p>}
+            <LiveSourceTransferProgress kind="import" active={busy} />
             <div className="flex gap-2 pt-1">
               <Button disabled={busy} onClick={close} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[13px] text-on pressable">{file ? tr("common.close") : tr("common.cancel")}</Button>
-              {(!file || (!readError && !!input)) && (
-                <Button disabled={busy || !!readError || !input} onClick={() => void confirmImport()} className="flex-1 h-9 rounded-(--r-ctl) brand-grad text-[13px] font-semibold text-on-primary pressable disabled:opacity-50">
-                  {busy ? tr("common.importing") : file ? tr("common.retry") : tr("common.import")}
+              {(!file || canImportFile) && (
+                <Button disabled={busy || !!readError || (!canImportFile && !input)} onClick={() => void confirmImport()} className="flex-1 h-9 rounded-(--r-ctl) brand-grad text-[13px] font-semibold text-on-primary pressable disabled:opacity-50">
+                  {busy ? (
+                    <span className="inline-flex items-center justify-center gap-1.5">
+                      <SourceTransferSpinner size="sm" tone="on-primary" />
+                      <span>{tr("common.importing")}</span>
+                    </span>
+                  ) : file ? tr("common.retry") : tr("common.import")}
                 </Button>
               )}
             </div>
@@ -228,8 +283,8 @@ function SourceGate() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wide, setWide] = useState(() => window.innerWidth >= 600);
   const updateDialogOpen = useAppUpdateDialog() !== null;
-  const [pendingDeepLink] = usePendingDeepLink();
-  const [pendingSourceFile] = usePendingSourceFile();
+  const [pendingDeepLink, clearPendingDeepLink] = usePendingDeepLink();
+  const [pendingSourceFile, clearPendingSourceFile] = usePendingSourceFile();
 
   useEffect(() => watchUpdateChecks(checkAppUpdateInBackground), []);
 
@@ -298,7 +353,11 @@ function SourceGate() {
     <>
       {showPreSource ? (
         <div className={`fixed inset-0 ${isMobile ? "bg-bg" : "flex flex-col bg-canvas win-root"} plat-${platform}`} style={preSourceShellStyle()}>
-          {!isMobile && <DesktopWindowBar />}
+          {!isMobile && (
+            <Suspense fallback={<div className="win-titlebar shrink-0 w-full" aria-hidden />}>
+              <DesktopWindowBar />
+            </Suspense>
+          )}
           <div className={isMobile ? "absolute inset-0" : "relative flex-1 min-h-0 overflow-hidden bg-bg"}>
             {!readyForApp && (
               <div
@@ -322,13 +381,19 @@ function SourceGate() {
                 </Suspense>
               </div>
             )}
-            <QuickLanguageBar
-              surface="launch"
-              suppressed={settingsOpen || updateDialogOpen || Boolean(pendingDeepLink || pendingSourceFile)}
-            />
+            <Suspense fallback={null}>
+              <QuickLanguageBar
+                surface="launch"
+                suppressed={settingsOpen || updateDialogOpen || Boolean(pendingDeepLink || pendingSourceFile)}
+              />
+            </Suspense>
             <ToastHost />
           </div>
-          {!isMobile && (platform === "windows" || platform === "linux") && <ResizeHandles />}
+          {!isMobile && (platform === "windows" || platform === "linux") && (
+            <Suspense fallback={null}>
+              <ResizeHandles />
+            </Suspense>
+          )}
         </div>
       ) : (
         <ErrorBoundary name="app-shell" edition="standard">
@@ -336,7 +401,13 @@ function SourceGate() {
         </ErrorBoundary>
       )}
       <LazyUpdateDialogHost />
-      <DeepLinkImportPrompt onImported={refreshSourceState} />
+      <DeepLinkImportPrompt
+        link={pendingDeepLink}
+        clearLink={clearPendingDeepLink}
+        file={pendingSourceFile}
+        clearFile={clearPendingSourceFile}
+        onImported={refreshSourceState}
+      />
       <LazyOledBurnInGuard />
     </>
   );

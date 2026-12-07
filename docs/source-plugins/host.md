@@ -14,16 +14,20 @@
 | `manifest.version`、`manifest.apiVersion` | **必须**符合三段语义化版本 `major.minor.patch`（如 `1.0.0`，不可带 `v` 前缀或仅两段，最多 32 字节且不含 `..`/`/`/`\`；允许 `-prerelease` 后缀，但自动更新比较只看前三段数字）；API 版本用字符串 `"1"` |
 | `manifest.runtime` | `kind: "quickjs"`；开发目录可用相对入口，成品 `entry: "inline"` |
 | `manifest.capabilities` | 用布尔值声明支持的模块和播放格式（`playback.subtitles` 为保留字段，当前暂未启用）；声明与方法的关系见[方法参考](methods.md) |
-| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview` |
+| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview`；另可选顶层 `sorts`（最多 16 项，列表排序选项） |
 | `manifest.links.videoIdPathPattern` | 可选；匹配当前源的 URL 路径，首个捕获组应是可用的数字影片 ID；字段最多 128 字节 |
 | `manifest.account` | 可选；声明登录/注册表单（`login`、`register`）与账号子能力（`features`）。`login.enabled` 不可为 `false`；`register.enabled: false` 可隐藏注册入口；启用且提供 `fields` 时为 1～12 项（类型支持 `text`/`email`/`tel`/`password`/`code`/`captcha`/`turnstile`，单表单最多 2 个 `code`、2 个 `captcha`、1 个 `turnstile`），`name` 须为 1～40 位 ASCII 标识符且禁保留键（`__proto__`/`prototype`/`constructor`/`fields`/`challenges`/`expectedUserId`/`expectedOrigin`/`credentialOrigin`），`code` 须声明指向 `text`/`email`/`tel` 的 `targetField`（`cooldownSecs` 限 10～600），`confirmOf` 仅可用于 `password` 且不可自引用/循环，UI 文案不含 `<`/`>` 与控制字符，`autoComplete` 须在白名单内；`features` 含 `favorites`/`history`/`following`/`profile`（默认全 `true`）；`turnstile` 当前为预留槽位 |
 | `manifest.media.imageDecrypt` | 仅在封面实际需要时使用；`algorithm: "aes-128-cbc"`；`key`、`iv` 为 16 字节 ASCII，或解码为 16 字节的 Base64/Base64URL |
-| `code` | 内联 JavaScript，非空，最多 256 KiB；JSON 输入和分享口令输入各最多 512 KiB |
+| `manifest.media.hlsUnwrap` | 可选；仅在 HLS 播放列表或分片封装在 PNG 辅助 chunk 时使用。`kind: "png-chunk"`；`chunk` 为 4 位 ASCII 字母且首字母小写的 PNG 辅助 chunk 类型名（拒绝 `IHDR`/`IDAT`/`IEND` 等关键块）；`encoding` 为 `"flag-zlib"`（首字节 `0x00` 原文、`0x01` zlib 压缩）、`"raw"` 或 `"zlib"`。仅对 PNG 响应执行解包，同源内的标准非 PNG HLS 仍原样透传 |
+| `code` | 内联 JavaScript，非空，最多 2 MiB；单源 JSON 与 `hghubx-src://` 口令各最多 2 MiB；多源分享包、短链、远程链接、订阅与外部源文件导入上限 20 MiB |
 | `updateUrls` | 可选，成品顶层的 HTTPS 地址数组，最多 8 项；开发目录里写在 `manifest.json` 顶层，由打包工具移到包顶层 |
 | `signature` | 可选；含 `algorithm`、`keyId`、`publicKey` 和 `sig`，自签包必须附公钥 |
 
 `catalog.shortcuts` 和 `catalog.channels` 的 `sorts` 最多 16 项，可为字符串 key 或
 `{ key, name, default? }`。每组至多一个 `default: true`；未指定时用第一项。
+顶层 `catalog.sorts` 用同一形状与同一上限声明列表排序选项：源声明时标准版频道页右上角漏斗菜单显示
+声明的选项（显示名用声明的 `name`，不翻译），请求 `category` 时通过独立可选字段 `order` 传入当前
+排序 key，频道二级分类仍走 `sort` 互不冲突；未声明时省略 `order`，漏斗菜单保持原有的本地指标排序。
 `icon` 支持 8 个内置图标名：`clock`、`star`、`spark`、`award`、`flame`、`film`、`layers`、`trophy`（其余回退 `film`）。
 频道 `kind` 为 `"post"` 时作为图文频道（受 `capabilities.posts` 控制），其余视为视频频道。
 频道 `preview` 可配 `limit`（1～20）、`cate`、`moreLabel`、`moreCate`、`moreName`
@@ -34,19 +38,17 @@
 
 | 清单字段 | 作用 |
 | --- | --- |
-| `network.origins` | 业务 API 固定线路；首项是默认地址。正常业务应读取 `host.info.baseUrl`，不要在脚本里覆盖用户的线路选择 |
-| `network.mediaOrigins` | 声明封面、媒体及播放链所使用的 HTTPS origin，参与清单校验、离线源判定、签名载荷和 `host.info.mediaOrigins`；**不会加入 `host.fetch` 白名单**，当前客户端本地媒体路由也不以此字段拦截媒体域名 |
-| `network.publishOrigins` | `discoverMirrors` 读取发布页所需的地址；另可使用 `origins` 中的地址 |
-| `updateUrls` | 独立的包更新地址；不自动加入业务请求白名单 |
+| `network.origins` | 业务 API 固定线路与受限子域通配符（`https://*.example.com`），最多 64 项；首个非通配符项是默认地址。通配符项仅用于 `host.fetch` / 诊断白名单匹配，不作为固定线路展示、默认 `baseUrl` 或 `trusted_auth_origin`。正常业务应读取 `host.info.baseUrl`，不要在脚本里覆盖用户的线路选择 |
+| `network.mediaOrigins` | 声明封面、媒体及播放链所使用的 HTTPS origin 或受限子域通配符（`https://*.example.com`），最多 64 项，参与清单校验、离线源判定、签名载荷和 `host.info.mediaOrigins`；**不会加入 `host.fetch` 白名单**，当前客户端本地媒体路由也不以此字段拦截媒体域名 |
+| `network.publishOrigins` | `discoverMirrors` 读取发布页所需的精确 HTTPS origin（最多 16 项，不支持通配符）；另可使用 `origins` 中的地址 |
+| `updateUrls` | 独立的包更新地址（最多 8 项，不支持通配符）；不自动加入业务请求白名单 |
 
-每类网络地址最多 16 项；用 HTTPS origin 声明域名和可选端口，不把路径或凭据写进
-origin。重定向也必须经过宿主的地址与网络校验。登录凭据只用于所属且获授权的线路；
-不要自行把凭据转发给发布页、第三方媒体域或其他镜像。详见[线路子系统](../subsystems/upstream-lines.md)。
+`network.origins` 与 `network.mediaOrigins` 各自最多 64 项，`network.publishOrigins` 最多 16 项；精确项用 HTTPS origin 声明域名和可选端口，不把路径或凭据写进 origin。通配符项仅允许 `https://*.<domain>.<tld>` 形式（严格 HTTPS、通配符后至少两级合法域名标签，拒绝 `https://*`、`https://*.com`、嵌套 `*`、端口、路径、查询串、认证信息、IP 字面量与本机/保留域），且运行期每次请求仍须经宿主 `network_policy`、DNS 固定与私网/SSRF 检查。重定向也必须经过宿主的地址与网络校验。登录凭据只用于所属且获授权的线路；不要自行把凭据转发给发布页、第三方媒体域或其他镜像。详见[线路子系统](../subsystems/upstream-lines.md)。
 
 ## 宿主接口
 
 每次调用都会加载源脚本和建立独立 QuickJS 上下文，`host` 既是全局对象，也作为方法第二个参数传入。
-方法应直接返回可序列化的 JSON 值：宿主不会等待 `Promise`。全局变量不是跨调用存储。
+方法可直接返回可序列化的 JSON 值，也可返回 `Promise`（如 `async` 方法）：宿主会在同一次调用的超时与内存限额内驱动 QuickJS 微任务队列等待其完成，并沿用相同的错误映射规则；永不落定的 `Promise` 会在微任务队列排空后直接报错。全局变量不是跨调用存储。
 
 | 接口 | 入参、返回及边界 |
 | --- | --- |
@@ -58,7 +60,7 @@ origin。重定向也必须经过宿主的地址与网络校验。登录凭据�
 | `host.storage.get(key)` | 返回字符串或 `null` |
 | `host.storage.set(key, value)` | 存 UTF-8 字符串；传 `null` 删除；超限或落盘错误抛出异常 |
 
-运行时内存上限 16 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
+运行时内存上限 32 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
 `host.info.limits.timeoutMs` 是本次配置。`host.fetch` 的 `timeoutMs` 默认 10000 毫秒，转秒后夹紧至 2～20 秒，最多跟随 5 次重定向；
 常规调用中单次 `host.fetch` 不按脚本剩余时限提前中断（一键检测时受剩余时限约束），但请求返回回到 JS 后若已超脚本时限会立即中止执行。
 请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 6 个底层传输请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`），且不向 `res.headers` 暴露原始 `Set-Cookie`。
@@ -78,5 +80,5 @@ Cookie 须通过单次请求的 `cookies`（对象或 `"k=v; ..."` 串，`header
 
 v1 自签使用 Ed25519。公钥为无填充 Base64URL 的 32 字节原始公钥，签名是同样编码的 64 字节签名。
 [签名代码](../../src-tauri/src/source/verify.rs)定义被签名的字段：源 ID、版本、API 版本、运行时类型、
-三类网络地址、更新地址、封面解密参数和脚本摘要；**不是整个清单**。当前客户端没有内置受信任公钥；
+三类网络地址、更新地址、封面解密参数、脚本摘要及可选的 HLS 解包参数（未声明 `manifest.media.hlsUnwrap` 时省略该行，与既有 v1 签名载荷逐字节兼容）；**不是整个清单**。当前客户端没有内置受信任公钥；
 附带公钥且签名匹配代表自签完整性，不代表官方认证，不要仅凭 `keyId` 识别发布者。
