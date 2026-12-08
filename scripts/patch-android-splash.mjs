@@ -127,6 +127,24 @@ for (const directory of directories) {
 for (const [path, xml] of pending) writeFileSync(path, xml);
 console.log(`[splash] Android ${themeCount} 个主题背景已对齐 → ${BRAND}（更新 ${pending.size} 个文件）`);
 
+// Translucent modal dialog theme for SourceBrowserFetchActivity so HGhubX remains softly dimmed
+// behind the compact verification card instead of flashing an opaque launch-color full screen.
+const verifyThemePath = join(valuesDir, "browser_verify_theme.xml");
+const verifyThemeXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.hghubx.BrowserVerify" parent="Theme.hghubx">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation</item>
+    </style>
+</resources>
+`;
+if (!existsSync(verifyThemePath) || readFileSync(verifyThemePath, "utf8") !== verifyThemeXml) {
+  writeFileSync(verifyThemePath, verifyThemeXml);
+}
+
 const appActivityPath = join(root, "src-tauri", "gen", "android", "app", "src", "main", "java", "com", "hghubx", "app", "MainActivity.kt");
 const standardAndroid = existsSync(appActivityPath);
 
@@ -136,7 +154,7 @@ if (standardAndroid && !existsSync(manifestPath)) fail(manifestPath, "标准版�
 if (existsSync(manifestPath)) {
   const manifestRaw = readFileSync(manifestPath, "utf8");
   let updatedManifest = manifestRaw;
-  if (!/android:scheme\s*=\s*["']hghubx["']/.test(updatedManifest)) {
+  if (!standardAndroid && !/android:scheme\s*=\s*["']hghubx["']/.test(updatedManifest)) {
     const deepLinkFilter = `
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -145,26 +163,6 @@ if (existsSync(manifestPath)) {
                 <data android:scheme="hghubx" android:host="import" />
             </intent-filter>`;
     updatedManifest = updatedManifest.replace(/(<\/activity\s*>)/, `${deepLinkFilter}\n        $1`);
-  }
-  if (standardAndroid && !/android:mimeType\s*=\s*["']application\/json["']/.test(updatedManifest)) {
-    // A file manager's "Open with" is a VIEW URI whose MIME type decides whether HGhubX is listed.
-    // Keep the scheme deep link separate: content/file URIs need no scheme and no storage permission.
-    const sourceFileFilter = `
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/json" />
-                <data android:mimeType="text/json" />
-                <data android:mimeType="application/*+json" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/json" />
-                <data android:mimeType="text/json" />
-                <data android:mimeType="application/*+json" />
-            </intent-filter>`;
-    updatedManifest = updatedManifest.replace(/(<\/activity\s*>)/, `${sourceFileFilter}\n        $1`);
   }
   if (!/android\.permission\.CAMERA/.test(updatedManifest)) {
     updatedManifest = updatedManifest.replace(
@@ -361,15 +359,25 @@ if (existsSync(manifestPath)) {
       '    android:exported="false"',
       '    android:process=":source_browser_fetch"',
       '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"',
-      '    android:theme="@style/Theme.hghubx" />',
+      '    android:theme="@style/Theme.hghubx.BrowserVerify" />',
     ];
-    const legacyFetchActivity = [
-      '<activity',
-      '    android:name=".SourceBrowserFetchActivity"',
-      '    android:exported="false"',
-      '    android:process=":source_browser"',
-      '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"',
-      '    android:theme="@style/Theme.hghubx" />',
+    const legacyFetchActivities = [
+      [
+        '<activity',
+        '    android:name=".SourceBrowserFetchActivity"',
+        '    android:exported="false"',
+        '    android:process=":source_browser"',
+        '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"',
+        '    android:theme="@style/Theme.hghubx" />',
+      ],
+      [
+        '<activity',
+        '    android:name=".SourceBrowserFetchActivity"',
+        '    android:exported="false"',
+        '    android:process=":source_browser_fetch"',
+        '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"',
+        '    android:theme="@style/Theme.hghubx" />',
+      ],
     ];
     const existingFetchActivity = matches(
       updatedManifest,
@@ -382,7 +390,9 @@ if (existsSync(manifestPath)) {
       updatedManifest = updatedManifest.slice(0, at) + "    " +
         sourceBrowserFetchActivity.join("\n        ") + "\n    " + updatedManifest.slice(at);
     } else if (existingFetchActivity.length === 1 &&
-        existingFetchActivity[0][0].replace(/\s+/g, " ") === legacyFetchActivity.join(" ").replace(/\s+/g, " ")) {
+        legacyFetchActivities.some((legacy) =>
+          existingFetchActivity[0][0].replace(/\s+/g, " ") === legacy.join(" ").replace(/\s+/g, " ")
+        )) {
       const at = existingFetchActivity[0].index;
       updatedManifest = updatedManifest.slice(0, at) +
         sourceBrowserFetchActivity.join("\n        ") +
@@ -390,6 +400,76 @@ if (existsSync(manifestPath)) {
     } else if (existingFetchActivity.length !== 1 ||
         existingFetchActivity[0][0].replace(/\s+/g, " ") !== sourceBrowserFetchActivity.join(" ").replace(/\s+/g, " ")) {
       fail(manifestPath, "Android 独立源站取页交互 Activity 声明与预期范围不一致");
+    }
+
+    // Route external JSON file VIEW/SEND and hghubx://import intents through a lightweight
+    // transparent trampoline Activity so startActivityForResult callers (e.g. Telegram) never
+    // instantiate a second WebView-less MainActivity inside the caller's task.
+    const mainActivityBlocks = matches(
+      updatedManifest,
+      /(<activity\b[^>]*\sandroid:name\s*=\s*["'](?:\.|com\.hghubx\.app\.)MainActivity["'][^>]*>)([\s\S]*?)(<\/activity\s*>)/g,
+    );
+    if (mainActivityBlocks.length !== 1) fail(manifestPath, "无法定位 Android MainActivity 完整声明");
+    const mainBlock = mainActivityBlocks[0];
+    const cleanedMainBody = mainBlock[2].replace(
+      /\s*<intent-filter\b[^>]*>[\s\S]*?<\/intent-filter\s*>/g,
+      (filterXml) => (
+        /android:scheme\s*=\s*["']hghubx["']/.test(filterXml) ||
+        /android:mimeType\s*=\s*["'](?:application\/json|text\/json|application\/\*?\+json)["']/.test(filterXml)
+          ? ""
+          : filterXml
+      ),
+    );
+    if (cleanedMainBody !== mainBlock[2]) {
+      updatedManifest =
+        updatedManifest.slice(0, mainBlock.index) +
+        mainBlock[1] + cleanedMainBody + mainBlock[3] +
+        updatedManifest.slice(mainBlock.index + mainBlock[0].length);
+    }
+
+    const sourceImportProxyActivity = [
+      '<activity',
+      '    android:name=".SourceImportProxyActivity"',
+      '    android:exported="true"',
+      '    android:excludeFromRecents="true"',
+      '    android:taskAffinity=""',
+      '    android:theme="@android:style/Theme.Translucent.NoTitleBar"',
+      '    android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">',
+      '    <intent-filter>',
+      '        <action android:name="android.intent.action.VIEW" />',
+      '        <category android:name="android.intent.category.DEFAULT" />',
+      '        <category android:name="android.intent.category.BROWSABLE" />',
+      '        <data android:scheme="hghubx" android:host="import" />',
+      '    </intent-filter>',
+      '    <intent-filter>',
+      '        <action android:name="android.intent.action.VIEW" />',
+      '        <category android:name="android.intent.category.DEFAULT" />',
+      '        <data android:mimeType="application/json" />',
+      '        <data android:mimeType="text/json" />',
+      '        <data android:mimeType="application/*+json" />',
+      '    </intent-filter>',
+      '    <intent-filter>',
+      '        <action android:name="android.intent.action.SEND" />',
+      '        <category android:name="android.intent.category.DEFAULT" />',
+      '        <data android:mimeType="application/json" />',
+      '        <data android:mimeType="text/json" />',
+      '        <data android:mimeType="application/*+json" />',
+      '    </intent-filter>',
+      '</activity>',
+    ];
+    const existingImportProxy = matches(
+      updatedManifest,
+      /<activity\b[^>]*\sandroid:name\s*=\s*["'](?:\.|com\.hghubx\.app\.)SourceImportProxyActivity["'][^>]*>[\s\S]*?<\/activity\s*>/g,
+    );
+    if (existingImportProxy.length === 0) {
+      const closing = matches(updatedManifest, /<\/application\s*>/g);
+      if (closing.length !== 1) fail(manifestPath, "无法定位 Android 应用结束标签");
+      const at = closing[0].index;
+      updatedManifest = updatedManifest.slice(0, at) + "    " +
+        sourceImportProxyActivity.join("\n        ") + "\n    " + updatedManifest.slice(at);
+    } else if (existingImportProxy.length !== 1 ||
+        existingImportProxy[0][0].replace(/\s+/g, " ") !== sourceImportProxyActivity.join(" ").replace(/\s+/g, " ")) {
+      fail(manifestPath, "Android 外部导入中转 Activity 声明与预期范围不一致");
     }
 
     // Standard Android only: enable native Picture-in-Picture and preserve WebView across PiP resizes.
@@ -510,6 +590,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -519,6 +600,28 @@ import kotlin.math.roundToInt
 class HgUpdateFileProvider : FileProvider()
 
 class MainActivity : TauriActivity() {
+  companion object {
+    const val EXTRA_FORWARDED_DEEP_LINK = "com.hghubx.app.forwardedDeepLink"
+    private val activeLock = Any()
+    private var primaryRef: WeakReference<MainActivity>? = null
+
+    fun activeInstance(): MainActivity? = synchronized(activeLock) {
+      primaryRef?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+    }
+
+    fun dispatchSourceFileEvent() {
+      val activity = activeInstance() ?: return
+      activity.runOnUiThread {
+        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+        val wv = activity.currentWebView() ?: return@runOnUiThread
+        try {
+          wv.evaluateJavascript("window.dispatchEvent(new Event('hg:source-file'));", null)
+        } catch (_: Throwable) {}
+      }
+    }
+  }
+
+  private var isDuplicateInstance = false
   private var barsStyle = ""
   private var imeBottom = 0
   private var hookedWebView: WebView? = null
@@ -670,7 +773,11 @@ class MainActivity : TauriActivity() {
       }
 
       if (webView == null) {
-        backgroundIfCurrent()
+        if (!isTaskRoot) {
+          finish()
+        } else {
+          backgroundIfCurrent()
+        }
         return
       }
       // One dispatcher callback wins. Never call the Tauri callback as well.
@@ -772,12 +879,27 @@ class MainActivity : TauriActivity() {
     return null
   }
 
+  private fun cachedUpdateFile(): File? {
+    val canonicalDir = File(cacheDir.canonicalFile, "updates").canonicalFile
+    if (!canonicalDir.isDirectory) return null
+    val candidates = canonicalDir.listFiles { entry ->
+      entry.isFile &&
+        entry.name.startsWith("hghubx-android-update") &&
+        entry.name.endsWith(".apk")
+    } ?: return null
+    return candidates
+      .map { it.canonicalFile }
+      .filter { it.parentFile == canonicalDir && it.isFile }
+      .sortedByDescending { it.lastModified() }
+      .firstOrNull()
+  }
+
   // Only a system installation UI receives a read grant for the private cached APK.
   @Suppress("DEPRECATION")
   private fun installUpdateOnUiThread(allowPermissionRequest: Boolean, deadline: Long): String {
     if (isFinishing || isDestroyed || SystemClock.elapsedRealtime() >= deadline) return "failed"
     return try {
-      val file = File(cacheDir.canonicalFile, "updates/hghubx-android-update.apk")
+      val file = cachedUpdateFile() ?: return "missing"
       updatePackageStatus(file)?.let { return it }
       if (SystemClock.elapsedRealtime() >= deadline) return "failed"
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
@@ -791,12 +913,15 @@ class MainActivity : TauriActivity() {
       val uri = FileProvider.getUriForFile(this, "$packageName.hghubx_updates", file)
       val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "application/vnd.android.package-archive")
-        clipData = ClipData.newRawUri("HGhubX", uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        clipData = ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       val systemInstaller = packageManager.queryIntentActivities(
         intent, PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY
       ).firstOrNull { it.activityInfo?.exported == true }?.activityInfo ?: return "failed"
+      try {
+        grantUriPermission(systemInstaller.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      } catch (_: SecurityException) {}
       intent.setClassName(systemInstaller.packageName, systemInstaller.name)
       startActivity(intent)
       "launched"
@@ -1134,6 +1259,9 @@ class MainActivity : TauriActivity() {
     lastPushedInsetsWebView = null
     insetsRetriesScheduledFor = null
     attachWebViewBridges(webView)
+    if (SourceFileImports.hasPending()) {
+      dispatchSourceFileEvent()
+    }
   }
 
   private fun findWebView(view: View?): WebView? {
@@ -1146,13 +1274,21 @@ class MainActivity : TauriActivity() {
     return null
   }
 
-  private fun captureDeepLink(intent: Intent?) {
-    val raw = intent?.dataString ?: return
-    if (raw.startsWith("hghubx://", ignoreCase = true)) {
-      ++deepLinkGen
-      pendingDeepLink = raw
-      findViewById<View>(android.R.id.content)?.let { deliverDeepLink(it) }
+  private fun extractDeepLink(intent: Intent?): String? {
+    val forwarded = intent?.getStringExtra(EXTRA_FORWARDED_DEEP_LINK)?.trim()
+    if (!forwarded.isNullOrEmpty()) {
+      intent?.removeExtra(EXTRA_FORWARDED_DEEP_LINK)
+      if (forwarded.startsWith("hghubx://", ignoreCase = true)) return forwarded
     }
+    val raw = intent?.dataString?.trim() ?: return null
+    return raw.takeIf { it.startsWith("hghubx://", ignoreCase = true) }
+  }
+
+  private fun captureDeepLink(intent: Intent?) {
+    val raw = extractDeepLink(intent) ?: return
+    ++deepLinkGen
+    pendingDeepLink = raw
+    findViewById<View>(android.R.id.content)?.let { deliverDeepLink(it) }
   }
 
   private fun deliverDeepLink(content: View) {
@@ -1185,15 +1321,37 @@ class MainActivity : TauriActivity() {
   }
 
   private fun captureSourceFile(intent: Intent?) {
-    val handler = Handler(Looper.getMainLooper())
     SourceFileImports.capture(applicationContext, intent) {
-      handler.post {
-        val content = findViewById<View>(android.R.id.content) ?: return@post
-        val wv = findWebView(content) ?: return@post
-        try {
-          wv.evaluateJavascript("window.dispatchEvent(new Event('hg:source-file'));", null)
-        } catch (_: Throwable) {}
+      dispatchSourceFileEvent()
+    }
+  }
+
+  private fun bringPrimaryToFront(deepLink: String?) {
+    val flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+      Intent.FLAG_ACTIVITY_SINGLE_TOP or
+      Intent.FLAG_ACTIVITY_CLEAR_TOP or
+      Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+    val target = Intent(this, MainActivity::class.java).apply {
+      action = Intent.ACTION_MAIN
+      addCategory(Intent.CATEGORY_LAUNCHER)
+      addFlags(flags)
+      if (deepLink != null) {
+        putExtra(EXTRA_FORWARDED_DEEP_LINK, deepLink)
       }
+    }
+    try {
+      startActivity(target)
+    } catch (_: Throwable) {
+      try {
+        startActivity(
+          Intent(this, MainActivity::class.java).apply {
+            addFlags(flags)
+            if (deepLink != null) {
+              putExtra(EXTRA_FORWARDED_DEEP_LINK, deepLink)
+            }
+          },
+        )
+      } catch (_: Throwable) {}
     }
   }
 
@@ -1246,13 +1404,22 @@ class MainActivity : TauriActivity() {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    if (isDuplicateInstance) return
     setIntent(intent)
     captureDeepLink(intent)
     captureSourceFile(intent)
   }
 
+  override fun onRestart() {
+    super.onRestart()
+    if (isDuplicateInstance && !isFinishing && !isDestroyed) {
+      finish()
+    }
+  }
+
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
+    if (isDuplicateInstance) return
     if (::pipHelper.isInitialized) {
       pipHelper.onUserLeaveHint(this, currentWebView())
     }
@@ -1263,6 +1430,7 @@ class MainActivity : TauriActivity() {
     newConfig: Configuration,
   ) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    if (isDuplicateInstance) return
     inNativePip = isInPictureInPictureMode
     if (isInPictureInPictureMode) {
       pipNotifiedActive = true
@@ -1280,6 +1448,7 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    if (isDuplicateInstance) return
     ++bgResumeToken
     if (::browserFetchClient.isInitialized) {
       browserFetchClient.onHostResumed()
@@ -1302,6 +1471,10 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
+    if (isDuplicateInstance) {
+      super.onPause()
+      return
+    }
     // Ignore an unconsumed result from before leaving this foreground session.
     ++backRequest
     super.onPause()
@@ -1324,6 +1497,10 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onStop() {
+    if (isDuplicateInstance) {
+      super.onStop()
+      return
+    }
     if (portraitWaitPending || portraitWaiter != null) {
       ++orientationToken
       portraitWaitPending = false
@@ -1356,6 +1533,15 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    if (isDuplicateInstance) {
+      super.onDestroy()
+      return
+    }
+    synchronized(activeLock) {
+      if (primaryRef?.get() === this) {
+        primaryRef = null
+      }
+    }
     ++orientationToken
     ++bgResumeToken
     ++deepLinkGen
@@ -1386,6 +1572,7 @@ class MainActivity : TauriActivity() {
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
+    if (isDuplicateInstance) return
     DynamicColorBridge.invalidateCache()
     DynamicColorBridge.applySystemBarTheme(window, lastSystemBarDark)
     val content = findViewById<View>(android.R.id.content) ?: return
@@ -1407,6 +1594,27 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    val existingPrimary = activeInstance()
+    if (existingPrimary != null && existingPrimary !== this) {
+      isDuplicateInstance = true
+      super.onCreate(savedInstanceState)
+      val forwardedLink = extractDeepLink(intent)
+      val stagingAsync = SourceFileImports.capture(applicationContext, intent) {
+        mainHandler.post {
+          dispatchSourceFileEvent()
+          if (!isFinishing && !isDestroyed) finish()
+        }
+      }
+      bringPrimaryToFront(forwardedLink)
+      if (!stagingAsync) {
+        dispatchSourceFileEvent()
+        finish()
+      }
+      return
+    }
+    synchronized(activeLock) {
+      primaryRef = WeakReference(this)
+    }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     DynamicColorBridge.applySystemBarTheme(window, lastSystemBarDark)
@@ -1467,6 +1675,13 @@ class MainActivity : TauriActivity() {
   if (!existsSync(generatedHelper) ||
       readFileSync(generatedHelper, "utf8") !== readFileSync(sourceFileHelper, "utf8")) {
     copyFileSync(sourceFileHelper, generatedHelper);
+  }
+  const sourceImportProxyHelper = join(root, "src-tauri", "android", "SourceImportProxyActivity.kt");
+  const generatedImportProxy = join(dirname(appActivityPath), "SourceImportProxyActivity.kt");
+  if (!existsSync(sourceImportProxyHelper)) fail(sourceImportProxyHelper, "缺少 Android 外部导入中转 Activity");
+  if (!existsSync(generatedImportProxy) ||
+      readFileSync(generatedImportProxy, "utf8") !== readFileSync(sourceImportProxyHelper, "utf8")) {
+    copyFileSync(sourceImportProxyHelper, generatedImportProxy);
   }
   const dynamicColorHelper = join(root, "src-tauri", "android", "DynamicColorBridge.kt");
   const generatedDynamicColor = join(dirname(appActivityPath), "DynamicColorBridge.kt");
@@ -1533,6 +1748,8 @@ class MainActivity : TauriActivity() {
     "79cc6dd3f3ed92b788195596c6e96acb52650199c73001846eda1f5efbc5eac2",
     "10d1a148c3c4723548ba40573d065030786b97411f37f34e1967a61fa310c24d",
     "3366bb51ecb75cac5d8bf29708efd7a3fe8993caba694d966ed6c2aefed229e1",
+    "5e400ef489248a82c39fe34a8e8f09ea5ba979672c323577edf3bd5434084257",
+    "fafdefdd0deab111d9ca7cb29fe66ca23d8fdf4f4a08852527cd9bc5cb7080f4",
   ]);
   if (![templateActivity, patchedActivity].some((expected) => normalize(expected) === normalized) &&
       !previousPatchedHashes.has(createHash("sha256").update(normalized).digest("hex"))) {
