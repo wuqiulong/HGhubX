@@ -6,6 +6,7 @@ pub(crate) mod browser_fetch;
 #[cfg(all(desktop, not(target_env = "ohos")))]
 pub(crate) mod browser_fetch_desktop;
 pub(crate) mod commands;
+pub(crate) mod crypto;
 pub(crate) mod file_import;
 pub(crate) mod lan;
 pub(crate) mod manifest;
@@ -46,8 +47,9 @@ pub fn flush_kv() {
 #[allow(unused_imports)]
 pub(crate) use commands::{
     accepts_persisted_line, active_allowed_origins, active_default_origin, active_hls_unwrap,
-    active_image_decrypt, active_origins, active_source_id, active_source_id_opt,
-    active_supports_account, installed_source_origins, invoke_active, invoke_active_with_fallback,
+    active_image_decrypt, active_image_headers, active_origins, active_source_id,
+    active_source_id_opt, active_supports_account, installed_source_origins, invoke_active,
+    invoke_active_with_fallback,
 };
 
 #[cfg(test)]
