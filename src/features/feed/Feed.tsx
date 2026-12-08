@@ -10,7 +10,6 @@ import { PlaybackLock, VideoSurface, createPlaybackClock, preloadHls, useMediaSe
 import { computeFeedWindow, useFeedMediaCache } from "./feedCache";
 import { useContentPreferences } from "../../shared/model/contentPreferences";
 import { PreferenceStorageNotice } from "../../shared/ui/PreferenceStorageNotice";
-import MobileHoldGuide from "./MobileHoldGuide";
 import { useFsIdle, useHomeNavIdle } from "./fsIdle";
 import { useMobileHoldGuide } from "./useMobileHoldGuide";
 import { useFeedDetails } from "./useFeedDetails";
@@ -27,6 +26,7 @@ import { tr } from "../../shared/i18n";
 const InplaceSearch = lazy(() => import("../search/InplaceSearch").then((m) => ({ default: m.InplaceSearch })));
 const TagBlockMenu = lazy(() => import("../../shared/ui/TagBlockMenu").then((m) => ({ default: m.TagBlockMenu })));
 const KeyboardShortcutsModal = lazy(() => import("./KeyboardShortcutsModal"));
+const MobileHoldGuide = lazy(() => import("./MobileHoldGuide"));
 
 type Props = {
   videoIds: number[];
@@ -467,6 +467,7 @@ export default function Feed({
                             setVsize((prev) => (prev.key === key && prev.scope === permissionKey && prev.w === w && prev.h === h ? prev : { key, scope: permissionKey, w, h }));
                             return true;
                           }}
+                          onPlay={() => { if (isCurrentPlayback()) setPaused(false); }}
                           onPlaying={() => { if (isCurrentPlayback()) { setPaused(false); setWaiting(false); setErr(""); setPlayingKey(playKey); } }}
                           onPause={() => { if (isCurrentPlayback()) setPaused(true); }}
                           onWaiting={() => { if (isCurrentPlayback()) setWaiting(true); }}
@@ -567,7 +568,11 @@ export default function Feed({
             canComments={capabilities.detail.comments} canEpisodes={capabilities.detail.episodes} />
         </Suspense>
       )}
-      {!isDesktop && <MobileHoldGuide open={showHoldGuide} onClose={holdGuide.dismiss} bottomInset={bottomInset} />}
+      {!isDesktop && showHoldGuide && (
+        <Suspense fallback={null}>
+          <MobileHoldGuide open onClose={holdGuide.dismiss} bottomInset={bottomInset} />
+        </Suspense>
+      )}
       {controlsLocked && <PlaybackLock active={active} rotated={rotated} immersive={!isDesktop && fs && !rotated} hideUnlockUntilTapped={!isDesktop} onBlocked={notifyLocked}
         onUnlock={() => {
           setControlsLocked(false);

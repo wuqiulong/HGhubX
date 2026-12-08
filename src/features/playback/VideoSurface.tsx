@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import type Hls from "hls.js";
-import type { ErrorData, Events as HlsEvents, MediaAttachingData } from "hls.js";
+import type { ErrorData, Events as HlsEvents, FragBufferedData, ManifestParsedData, MediaAttachingData } from "hls.js";
 import { isIos, isLinuxWebKit, isMobile, isPictureEnhanceSupported, platform } from "../../shared/api/api";
 import { PageCoveredContext } from "../../shared/model/pageVisibility";
 import { connectNativeMedia, playbackSource, releaseMediaElement } from "./mediaTransport";
@@ -9,7 +9,7 @@ import { getBufferedAheadSeconds, registerActivePlaybackVideo } from "./nextEpis
 import { hlsErrorMessage, mediaErrorMessage } from "./mediaErrors";
 import { mediaHost, mediaResource, observeHls, registerHlsVersion, usePlayerDiagnostics } from "../../shared/diagnostics/playbackDiagnostics";
 import { usePlaybackActivity } from "./usePlaybackActivity";
-import { finishIosUnmute, prepareIosUnmute, syncIosWebAudioSession } from "./mediaSession";
+import { beginIosAudioPlaybackPrep, isIosAudioSessionPlaybackReady, syncIosWebAudioSession } from "./mediaSession";
 import { isNativePipActive, subscribeNativePip } from "./nativePip";
 import { useProxyPlaybackRecovery } from "./useProxyPlaybackRecovery";
 import { createHlsRecovery, type HlsRecovery } from "./hlsRecovery";
@@ -31,6 +31,7 @@ import { tr } from "../../shared/i18n";
 
 const OUTRO_COUNTDOWN_SECS = 5;
 const VOLUME_EPSILON = 0.001;
+const IOS_AUDIO_TRANSITION_GUARD_MS = 800;
 const PAUSE_STOP_LOAD_GRACE_MS = 6000;
 const PAUSE_STOP_LOAD_MAX_MS = 12000;
 const PAUSE_RESUME_BUFFER_SECS = 6;
@@ -96,6 +97,50 @@ let cachedHlsCtor: HlsCtor | null = null;
 let cachedCapLevelController: CapLevelControllerCtor | undefined;
 let pendingHlsLoad: Promise<HlsCtor> | null = null;
 
+const MIN_SEEDED_BANDWIDTH_BPS = 500_000;
+const MAX_SEEDED_BANDWIDTH_BPS = 20_000_000;
+let lastMeasuredBandwidthBps: number | null = null;
+let bandwidthResetBound = false;
+
+function resetSessionBandwidth(): void {
+  lastMeasuredBandwidthBps = null;
+}
+
+function recordSessionBandwidth(bps: number): void {
+  if (!Number.isFinite(bps) || bps <= 0) return;
+  if (!bandwidthResetBound && typeof window !== "undefined") {
+    bandwidthResetBound = true;
+    window.addEventListener("hg:line-changed", resetSessionBandwidth);
+    window.addEventListener("hg:proxy-changed", resetSessionBandwidth);
+    window.addEventListener("hg:source-changed", resetSessionBandwidth);
+  }
+  lastMeasuredBandwidthBps = Math.max(
+    MIN_SEEDED_BANDWIDTH_BPS,
+    Math.min(MAX_SEEDED_BANDWIDTH_BPS, Math.round(bps)),
+  );
+}
+
+function isTimeBuffered(v: HTMLVideoElement, target: number): boolean {
+  const buffered = v.buffered;
+  if (!buffered || buffered.length === 0) return false;
+  const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+  for (let i = 0; i < buffered.length; i += 1) {
+    const start = buffered.start(i);
+    const end = buffered.end(i);
+    if (target >= start - 0.1 && (target <= end - 0.1 || (dur > 0 && end >= dur - 0.5 && target <= end + 0.1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInFlightFragCovering(hls: Hls, target: number): boolean {
+  const frag = hls.inFlightFragments?.main?.frag;
+  if (!frag || !Number.isFinite(frag.start)) return false;
+  const duration = Number.isFinite(frag.duration) ? frag.duration : 0;
+  return target >= frag.start - 0.5 && target <= frag.start + duration + 0.5;
+}
+
 function createHlsConfig(startPosition: number) {
   return {
     // 禁用从插播/内容引导 JSON 派生直连 URL 的可选功能。
@@ -111,6 +156,7 @@ function createHlsConfig(startPosition: number) {
     startFragPrefetch: true,
     capLevelToPlayerSize: true,
     ...(cachedCapLevelController ? { capLevelController: cachedCapLevelController } : undefined),
+    ...(lastMeasuredBandwidthBps !== null ? { abrEwmaDefaultEstimate: lastMeasuredBandwidthBps } : undefined),
     startPosition,
     ...(IS_LOW_MEM_TV
       ? { maxBufferSize: 20_000_000, maxBufferLength: 12, maxMaxBufferLength: 20, backBufferLength: 6 }
@@ -287,6 +333,23 @@ function createResponsiveCapLevelController(
       if (this.capping && this.mediaEl) {
         this.attachObservers();
         if (this.hlsOwner?.levels.length) this.detectPlayerSize();
+      }
+    }
+
+    protected override onManifestParsed(event: HlsEvents.MANIFEST_PARSED, data: ManifestParsedData): void {
+      // Reset capping on every manifest (including reused Hls.loadSource() transitions) and
+      // immediately cap manifests that declare RESOLUTION= even when CODECS= is omitted,
+      // so initial startLoad() selects the viewport-matched preheated variant instead of
+      // downloading an oversized uncached variant before BUFFER_CODECS arrives.
+      this.stopCapping();
+      if (this.hlsOwner) this.hlsOwner.autoLevelCapping = -1;
+      super.onManifestParsed(event, data);
+      if (
+        !this.capping
+        && this.hlsOwner?.config.capLevelToPlayerSize
+        && data.levels.some((level) => level.width > 0 && level.height > 0)
+      ) {
+        this.startCapping();
       }
     }
 
@@ -552,7 +615,64 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { ...diagnosticContext, active, resource: mediaResource(src) }, platform === "ios");
   const traceRef = useRef(trace);
   traceRef.current = trace;
-  const activity = usePlaybackActivity(videoRef, hlsRef, { active, autoPlay, src, trace, backgroundPlay });
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const bindVideoRef = useCallback((node: HTMLVideoElement | null) => {
+    videoRef.current = node;
+    if (videoElementRefRef.current) videoElementRefRef.current.current = node;
+    if (node && initializedVideoNodeRef.current !== node) {
+      initializedVideoNodeRef.current = node;
+      if (node.muted !== mutedRef.current) node.muted = mutedRef.current;
+    }
+  }, []);
+  const backgroundPlayRef = useRef(backgroundPlay);
+  backgroundPlayRef.current = backgroundPlay;
+  const muteSyncSeqRef = useRef(0);
+  const playPrepSeqRef = useRef(0);
+  const pendingMutedRef = useRef<boolean | null>(null);
+  const pendingMutedFinishRef = useRef<((invalidateDigest?: boolean) => void) | null>(null);
+  const muteGuardUntilRef = useRef(0);
+  const muteGuardRetriesRef = useRef(0);
+  const armIosAudioGuard = useCallback(() => {
+    if (!isIos) return;
+    muteGuardUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + IOS_AUDIO_TRANSITION_GUARD_MS;
+    muteGuardRetriesRef.current = 0;
+  }, []);
+  const prepareUnmutedPlay = useCallback(
+    (video: HTMLVideoElement, _source: string, isStillCurrent: () => boolean): Promise<void> | void => {
+      if (!isIos) return;
+      // Muted playback (or an in-flight mute -> unmute transition that clears video.muted and resumes
+      // on its own) does not need exclusive AVAudioSession pre-activation before video.play().
+      if (mutedRef.current || video.muted || pendingMutedRef.current !== null || video.volume <= VOLUME_EPSILON) {
+        return;
+      }
+      // If no transport is attached yet (e.g. manual click while media_http_origin is resolving),
+      // let video.play() execute synchronously to record intent; native_autoplay/manifest_autoplay
+      // will pre-activate once media attaches.
+      const hasAttachedMedia = Boolean(hlsRef.current || video.currentSrc || video.getAttribute("src"));
+      if (!hasAttachedMedia) return;
+      if (!video.paused && !video.ended && isIosAudioSessionPlaybackReady(backgroundPlayRef.current)) {
+        syncIosWebAudioSession(false);
+        return;
+      }
+      armIosAudioGuard();
+      const seq = ++playPrepSeqRef.current;
+      const prep = beginIosAudioPlaybackPrep(backgroundPlayRef.current, true);
+      return prep.done.then(() => {
+        const stillValid = playPrepSeqRef.current === seq
+          && videoRef.current === video
+          && !mutedRef.current
+          && !video.muted
+          && isStillCurrent();
+        prep.finish(!stillValid);
+        if (stillValid) {
+          armIosAudioGuard();
+        }
+      });
+    },
+    [armIosAudioGuard],
+  );
+  const activity = usePlaybackActivity(videoRef, hlsRef, { active, autoPlay, src, trace, backgroundPlay, beforePlay: prepareUnmutedPlay });
   const activityRef = useRef(activity);
   activityRef.current = activity;
   const effectiveIdleSuspended = idleSuspended && !active;
@@ -700,22 +820,6 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     if (!v || !activity.active || suspended) return;
     return registerActivePlaybackVideo(v);
   }, [activity.active, suspended, src]);
-  const mutedRef = useRef(muted);
-  mutedRef.current = muted;
-  const bindVideoRef = useCallback((node: HTMLVideoElement | null) => {
-    videoRef.current = node;
-    if (videoElementRefRef.current) videoElementRefRef.current.current = node;
-    if (node && initializedVideoNodeRef.current !== node) {
-      initializedVideoNodeRef.current = node;
-      if (node.muted !== mutedRef.current) node.muted = mutedRef.current;
-    }
-  }, []);
-  const backgroundPlayRef = useRef(backgroundPlay);
-  backgroundPlayRef.current = backgroundPlay;
-  const muteSyncSeqRef = useRef(0);
-  const pendingMutedRef = useRef<boolean | null>(null);
-  const muteGuardUntilRef = useRef(0);
-  const muteGuardRetriesRef = useRef(0);
   const applyMuted = (nextMuted: boolean) => {
     const v = videoRef.current;
     if (!v) return;
@@ -734,14 +838,18 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       return;
     }
     const seq = ++muteSyncSeqRef.current;
+    const cancelPendingMutedPrep = (invalidateDigest: boolean) => {
+      const finish = pendingMutedFinishRef.current;
+      pendingMutedFinishRef.current = null;
+      finish?.(invalidateDigest);
+    };
     const armMuteGuard = () => {
       if (!livePlaying) return;
-      muteGuardUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 650;
-      muteGuardRetriesRef.current = 0;
+      armIosAudioGuard();
     };
     if (nextMuted) {
       pendingMutedRef.current = null;
-      if (hadPending) finishIosUnmute();
+      if (hadPending) cancelPendingMutedPrep(true);
       armMuteGuard();
       v.muted = true;
       if (isSlideActive) syncIosWebAudioSession(true);
@@ -749,26 +857,35 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     }
     if (!livePlaying) {
       pendingMutedRef.current = null;
-      if (hadPending) finishIosUnmute();
+      if (hadPending) cancelPendingMutedPrep(true);
       if (isSlideActive) syncIosWebAudioSession(false);
       v.muted = false;
       return;
     }
     // iOS unmute while actively playing: switch AVAudioSession from Ambient/Inactive to
     // exclusive Playback BEFORE clearing video.muted so WebKit.GPU does not collide or pause.
+    cancelPendingMutedPrep(false);
     pendingMutedRef.current = false;
     armMuteGuard();
-    void prepareIosUnmute(backgroundPlayRef.current).then(() => {
-      if (muteSyncSeqRef.current !== seq) return;
-      pendingMutedRef.current = null;
-      const cur = videoRef.current;
-      if (!cur || cur !== v) {
-        finishIosUnmute();
+    const prep = beginIosAudioPlaybackPrep(backgroundPlayRef.current, true);
+    pendingMutedFinishRef.current = prep.finish;
+    void prep.done.then(() => {
+      if (muteSyncSeqRef.current !== seq) {
+        prep.finish(true);
         return;
       }
-      muteGuardUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 650;
+      pendingMutedRef.current = null;
+      if (pendingMutedFinishRef.current === prep.finish) {
+        pendingMutedFinishRef.current = null;
+      }
+      const cur = videoRef.current;
+      if (!cur || cur !== v) {
+        prep.finish(true);
+        return;
+      }
+      armIosAudioGuard();
       cur.muted = false;
-      finishIosUnmute();
+      prep.finish(false);
       if (
         cur.paused
         && !cur.ended
@@ -786,10 +903,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   applyMutedRef.current = applyMuted;
   useEffect(() => () => {
     muteSyncSeqRef.current += 1;
+    playPrepSeqRef.current += 1;
     if (pendingMutedRef.current !== null) {
       pendingMutedRef.current = null;
-      finishIosUnmute();
     }
+    const finish = pendingMutedFinishRef.current;
+    pendingMutedFinishRef.current = null;
+    finish?.(true);
     muteGuardUntilRef.current = 0;
   }, []);
   const proxyRecovery = useProxyPlaybackRecovery(videoRef, src, activity, trace);
@@ -862,7 +982,25 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       requestSeek(target, source);
       clearPauseStopTimers();
       stoppedByPauseRef.current = false;
-      if (hlsRef.current) { try { hlsRef.current.startLoad(target); } catch { /* ignore */ } }
+      const hls = hlsRef.current;
+      const plan = startPlanRef.current;
+      if (
+        hls
+        && hls.loadingEnabled
+        && !hls.hasEnoughToStart
+        && plan
+        && plan.src === latestSource.current
+        && !plan.fallbackApplied
+        && plan.kind !== "none"
+        && (source === "history_resume" || source === "tv_resume" || source === "tv_skip_intro")
+        && Math.abs(plan.target - target) <= 0.75
+      ) {
+        trace("seek.prestarted", { target, source });
+        return;
+      }
+      if (hls && (!hls.loadingEnabled || (!isTimeBuffered(v, target) && !isInFlightFragCovering(hls, target)))) {
+        try { hls.startLoad(target); } catch { /* ignore */ }
+      }
       const resume = !v.paused;
       try { v.currentTime = target; trace("seek.assigned", { target, source }); }
       catch (e) { trace("seek.rejected", { error_name: (e as Error).name }); throw e; }
@@ -984,10 +1122,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       const v = videoRef.current;
       if (!v) return;
       muteSyncSeqRef.current += 1;
+      playPrepSeqRef.current += 1;
       if (pendingMutedRef.current !== null) {
         pendingMutedRef.current = null;
-        finishIosUnmute();
       }
+      const finish = pendingMutedFinishRef.current;
+      pendingMutedFinishRef.current = null;
+      finish?.(true);
       muteGuardUntilRef.current = 0;
       setVideoVolume(v, effectiveVolume);
       if (v.muted !== mutedRef.current) v.muted = mutedRef.current;
@@ -1014,8 +1155,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         return;
       }
       const pooled = hlsPoolRef.current;
+      // iOS WKWebView runs hls.js without a Web Worker (`enableWorker: false`) over ManagedMediaSource;
+      // reusing an Hls instance triggers same-tick detachMedia/attachMedia MMS churn that can hang playback.
       const canReuse = Boolean(
-        pooled
+        !isIos
+        && pooled
         && !pooled.tainted
         && pooled.ctor === Hls
         && pooled.video === video
@@ -1098,8 +1242,12 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           }
         }
       };
-      const onFragBuffered = () => {
+      const onFragBuffered = (_e: unknown, data: FragBufferedData) => {
         if (disposed || latestSource.current !== src || hlsRef.current !== hls) return;
+        const loadMs = data?.stats?.loading ? data.stats.loading.end - data.stats.loading.start : 0;
+        if ((loadMs >= 15 || lastMeasuredBandwidthBps === null) && Number.isFinite(hls.bandwidthEstimate) && hls.bandwidthEstimate > 0) {
+          recordSessionBandwidth(hls.bandwidthEstimate);
+        }
         recoveryPendingRef.current = false;
         recovery.buffered();
         onClearError?.();
@@ -1163,7 +1311,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       const nextIsHlsOrEmpty = nextSrc === ""
         || playbackSource(nextSrc, canUseHlsJs(), latestPreferDirectRef.current).engine === "hls.js";
       const keepHls = Boolean(
-        pooled
+        !isIos
+        && pooled
         && !pooled.tainted
         && !suspendedRef.current
         && nextSrc !== src
@@ -1250,7 +1399,25 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       }
       return;
     }
-    if (hlsRef.current) { try { hlsRef.current.startLoad(target); } catch { /* ignore */ } }
+    if (
+      hlsRef.current
+      && hlsRef.current.loadingEnabled
+      && !hlsRef.current.hasEnoughToStart
+      && plan
+      && plan.src === latestSource.current
+      && plan.kind === "intro"
+      && !plan.fallbackApplied
+      && Math.abs(plan.target - target) <= 0.5
+    ) {
+      onTime?.(target);
+      trace("skip.intro", { target, prestarted: true });
+      onToastRef.current?.(tr("player.skippedIntroS", intro), "info", "playback-skip");
+      return;
+    }
+    const hls = hlsRef.current;
+    if (hls && (!hls.loadingEnabled || (!isTimeBuffered(v, target) && !isInFlightFragCovering(hls, target)))) {
+      try { hls.startLoad(target); } catch { /* ignore */ }
+    }
     try {
       v.currentTime = target;
       onTime?.(target);
@@ -1324,7 +1491,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         loop={loop}
         onClick={onClick}
         className={`relative z-[1] w-full h-full ${ambientGlowMounted ? "bg-transparent" : "bg-black"} ${fit === "cover" ? "object-cover" : "object-contain"} ${className}`}
-        style={{ zIndex: 1, ...(fadeIn ? { opacity: ready ? 1 : 0, transition: "opacity .35s" } : undefined) }}
+        style={{ zIndex: 1, ...(fadeIn ? { opacity: ready ? 1 : 0, transition: ready ? "opacity .12s ease-out" : "none" } : undefined) }}
         onLoadedData={(e) => {
           const v = e.target as HTMLVideoElement;
           setReady(true);
@@ -1372,12 +1539,19 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           reportSize(v);
         }}
         onDurationChange={(e) => reportDuration(e.target as HTMLVideoElement)}
-        onCanPlay={(e) => reportDuration(e.target as HTMLVideoElement)}
+        onCanPlay={(e) => {
+          const v = e.target as HTMLVideoElement;
+          if (v.readyState >= 2) setReady(true);
+          reportDuration(v);
+        }}
         onPlay={(e) => {
           const v = e.target as HTMLVideoElement;
           resumeLoadFromPause();
           syncGapController(undefined, v);
-          if (activity.isActive()) { onPlay?.(); onPlaying?.(); }
+          if (activity.isActive()) {
+            onPlay?.();
+            if (v.readyState >= 3 && !v.seeking) onPlaying?.();
+          }
         }}
         onPause={(e) => {
           const v = e.target as HTMLVideoElement;
@@ -1430,6 +1604,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           clearPauseStopTimers();
           stoppedByPauseRef.current = false;
           const v = e.target as HTMLVideoElement;
+          setReady(true);
           syncGapController(undefined, v);
           reportDuration(v);
           reportSize(v);

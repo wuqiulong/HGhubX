@@ -332,7 +332,7 @@ fn init_bounded_tokio_runtime() {
         .clamp(2, 4);
     if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(32)
+        .max_blocking_threads(128)
         .thread_keep_alive(std::time::Duration::from_secs(5))
         .enable_all()
         .build()
@@ -348,6 +348,7 @@ fn init_bounded_tokio_runtime() {
 #[cfg_attr(target_env = "ohos", tauri::ohos::entry_point)]
 pub fn run() {
     logging::install_panic_hook(net::redact_error_proxy_auth);
+    let _ = rustls::crypto::ring::default_provider().install_default();
     init_bounded_tokio_runtime();
     let builder = tauri::Builder::default();
     #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
