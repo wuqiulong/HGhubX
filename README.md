@@ -17,7 +17,7 @@
 
 `Rust + Tauri 2` · [`PolyForm Noncommercial 1.0.0`](LICENSE)
 
-[**前往 Releases 下载**](https://github.com/zxsos/HGhubX/releases) · [全平台安装包](#下载与安装) · [使用须知](#使用须知与免责声明) · [插件与工程](#插件开发与工程入口) · [TG 反馈群](https://t.me/HGhubX)
+[**前往 Releases 下载**](https://github.com/zxsos/HGhubX/releases) · [全平台安装包](#下载与安装) · [使用须知](#使用须知与免责声明) · [插件与工程](#插件开发与工程入口)
 
 <br />
 
@@ -56,7 +56,7 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 | **iOS** | 标准版（`v*`） | `ios.ipa`（未签名，需自签；含 iPhone Duo 适配，不含平衡音量） |
 | **HarmonyOS** | 标准版（`v*`） | `ohos_arm64_unsigned.hap`（未签名，需自签） |
 
-同签名、同应用标识覆盖安装会保留本地视频源、收藏、观看记录、偏好与语言包。问题反馈请提交 [GitHub Issues](https://github.com/zxsos/HGhubX/issues)，安全漏洞见 [`SECURITY.md`](SECURITY.md)，也可加入 [TG 反馈群](https://t.me/HGhubX)。
+同签名、同应用标识覆盖安装会保留本地视频源、收藏、观看记录、偏好与语言包。问题反馈请提交 [GitHub Issues](https://github.com/zxsos/HGhubX/issues)，安全漏洞见 [`SECURITY.md`](SECURITY.md)。
 
 ---
 
