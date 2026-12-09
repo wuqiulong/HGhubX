@@ -740,7 +740,9 @@ const MainTabs = memo(function MainTabs({ wide, pageActive, covered, bottomInset
   const locale = useLocale();
   const { tab, setTab } = useNavigation();
   const { activeSource } = useSourceState();
-  const sourceScope = activeSource?.id ?? "";
+  const sourceScope = activeSource
+    ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}`
+    : "";
   const availableTabs = useAvailableTabs();
   const defaultTab = availableTabs[0] ?? "profile";
   const goDefaultTab = useCallback(() => setTab(defaultTab), [setTab, defaultTab]);
@@ -1606,10 +1608,20 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
 
   useEffect(() => {
     if (!lanBgEnabled) return undefined;
-    const timer = window.setTimeout(() => {
+    let timer = window.setTimeout(() => {
       void pushGlobalLanSnapshot();
     }, 500);
-    return () => window.clearTimeout(timer);
+    const onOrgChanged = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void pushGlobalLanSnapshot();
+      }, 500);
+    };
+    window.addEventListener("hg:source-org-changed", onOrgChanged);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("hg:source-org-changed", onOrgChanged);
+    };
   }, [
     lanBgEnabled,
     activeSource?.id,

@@ -33,7 +33,7 @@ import {
   syncNativeSystemBarTheme,
 } from "../lib/systemTheme";
 import type { User } from "../api/types";
-import { readAutoPip, readBackgroundPlay, readStorage, STORAGE_KEYS, writeAutoPip, writeBackgroundPlay } from "../storage/storage";
+import { clearHomePagesForSource, readAutoPip, readBackgroundPlay, readStorage, STORAGE_KEYS, writeAutoPip, writeBackgroundPlay } from "../storage/storage";
 import {
   getHistorySnapshot,
   pickGuestData,
@@ -169,6 +169,8 @@ type Persist = GuestData & {
   skipIntroSecs: number;
   /** Seconds before episode end to auto-advance to next episode (0 = off, max 600). */
   skipOutroSecs: number;
+  /** Filter short ad blocks inserted into VOD HLS playlists (off by default). */
+  hlsAdFilter: boolean;
   /** Mobile long-press left-half slow motion (0.5x); default false = whole-screen fast hold. */
   holdSlowEnabled: boolean;
   /** Mobile Feed controls hidden from the on-screen chrome (`settings` is always visible). */
@@ -183,7 +185,7 @@ const DEFAULTS: Persist = {
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
   balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: false, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
-  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
+  skipIntroSecs: 0, skipOutroSecs: 0, hlsAdFilter: false, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
 };
 
 function clampSkipSecs(raw: unknown): number {
@@ -302,6 +304,7 @@ function loadPersistWithMeta(): LoadedPersist {
     const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
     const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
     const skipOutroSecs = clampSkipSecs(p.skipOutroSecs);
+    const hlsAdFilter = p.hlsAdFilter === true;
     const holdSlowEnabled = p.holdSlowEnabled === true;
     const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(p.hiddenPlaybackButtons);
     const oledGuard = p.oledGuard === true;
@@ -333,6 +336,7 @@ function loadPersistWithMeta(): LoadedPersist {
       enhanceStrength,
       skipIntroSecs,
       skipOutroSecs,
+      hlsAdFilter,
       holdSlowEnabled,
       hiddenPlaybackButtons,
       oledGuard,
@@ -465,6 +469,7 @@ type Store = {
   enhanceStrength: EnhanceStrength; setEnhanceStrength: (strength: EnhanceStrength) => void;
   skipIntroSecs: number; setSkipIntroSecs: (secs: number) => void;
   skipOutroSecs: number; setSkipOutroSecs: (secs: number) => void;
+  hlsAdFilter: boolean; setHlsAdFilter: (on: boolean) => void;
   holdSlowEnabled: boolean; setHoldSlowEnabled: (on: boolean) => void;
   hiddenPlaybackButtons: PlaybackButton[]; setHiddenPlaybackButtons: (buttons: PlaybackButton[]) => void;
   oledGuard: boolean; setOledGuard: (on: boolean) => void;
@@ -599,6 +604,7 @@ export type PreferencesState = Pick<
   | "enhanceStrength" | "setEnhanceStrength"
   | "skipIntroSecs" | "setSkipIntroSecs"
   | "skipOutroSecs" | "setSkipOutroSecs"
+  | "hlsAdFilter" | "setHlsAdFilter"
   | "holdSlowEnabled" | "setHoldSlowEnabled"
   | "hiddenPlaybackButtons" | "setHiddenPlaybackButtons"
   | "oledGuard" | "setOledGuard"
@@ -853,6 +859,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [sourceState, setSourceState] = useState<SourceStateSnapshot | null | "unsupported">(null);
   const sourceReqRef = useRef(0);
   const loadedSourceIdRef = useRef<string | null | undefined>(undefined);
+  const loadedSourceRevRef = useRef<string | undefined>(undefined);
+  const loadedSourceRevsRef = useRef<Map<string, string>>(new Map());
   const pendingEpochBumpRef = useRef(false);
   const sourceReadyPromiseRef = useRef<Promise<void> | null>(null);
   const resolveSourceReadyRef = useRef<(() => void) | null>(null);
@@ -884,9 +892,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ? snap.sources.find((s) => s.id === snap.activeSourceId) ?? null
           : null);
       const nextSourceId = nextSource?.id ?? null;
+      const nextSourceRev = nextSource ? `${nextSource.id}@${nextSource.version}@${nextSource.installedAt}` : "";
       const prevSourceId = loadedSourceIdRef.current;
+      const prevSourceRev = loadedSourceRevRef.current;
+      const prevRevs = loadedSourceRevsRef.current;
+      const nextRevs = new Map<string, string>();
+      for (const s of snap.sources) {
+        const rev = `${s.version}@${s.installedAt}`;
+        nextRevs.set(s.id, rev);
+        if (prevSourceId !== undefined) {
+          const oldRev = prevRevs.get(s.id);
+          if (oldRev !== undefined && oldRev !== rev) {
+            // Same-ID update / overwrite / rollback: clear cached Home page-count BEFORE React remounts <Home>.
+            clearHomePagesForSource(s.id);
+          }
+        }
+      }
+      if (prevSourceId !== undefined) {
+        for (const oldId of prevRevs.keys()) {
+          if (!nextRevs.has(oldId)) clearHomePagesForSource(oldId);
+        }
+      }
+      loadedSourceRevsRef.current = nextRevs;
       loadedSourceIdRef.current = nextSourceId;
-      const sourceChanged = prevSourceId !== undefined && prevSourceId !== nextSourceId;
+      loadedSourceRevRef.current = nextSourceRev;
+      const sourceChanged = prevSourceId !== undefined && (prevSourceId !== nextSourceId || prevSourceRev !== nextSourceRev);
       const shouldBump = pendingEpochBumpRef.current || sourceChanged;
       pendingEpochBumpRef.current = false;
       accountRef.current.setGuestSource(nextSourceId);
@@ -1025,7 +1055,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const prevSourceSigRef = useRef<string | undefined>(undefined);
   const readBootRef = useRef<() => void>(() => {});
   const activeSourceSig = activeSource
-    ? `${activeSource.id}@${activeSource.version}@${activeSource.origins.join(",")}`
+    ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}@${activeSource.origins.join(",")}`
     : "";
   useLayoutEffect(() => {
     accountRef.current.setGuestSource(activeSource?.id ?? null);
@@ -1038,13 +1068,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const nextId = activeSource?.id ?? null;
     const idChanged = prevSourceIdRef.current !== undefined && prevSourceIdRef.current !== nextId;
     const sigChanged = prevSourceSigRef.current !== undefined && prevSourceSigRef.current !== activeSourceSig;
-    if (idChanged) {
+    if (idChanged || sigChanged) {
       setStack((s) => {
         const kept = s.filter((p) => p.kind === "settings");
         return kept.length === s.length ? s : kept;
       });
-    }
-    if (idChanged || sigChanged) {
       // Run app_boot AFTER useLayoutEffect has updated guestSourceId & generation,
       // so setGuestSource cannot invalidate restoreSession when switching back to a logged-in source.
       readBootRef.current();
@@ -1193,6 +1221,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("hg:line-changed", changed);
       window.removeEventListener("hg:proxy-changed", changed);
     };
+  }, []);
+
+  // Rust 侧广告过滤默认关闭且不持久化：仅当本端已保存开启时在挂载时同步一次，
+  // 默认关闭时零启动 IPC；后续变更由 setHlsAdFilter 直接同步。
+  useEffect(() => {
+    if (p.hlsAdFilter) {
+      void api.hlsAdFilterSet(true).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const setStrictSecurity = useCallback(async (on: boolean) => {
@@ -1389,6 +1426,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSkipOutroSecs = useCallback((secs: number) => {
     setP((s) => ({ ...s, skipOutroSecs: clampSkipSecs(secs) }));
   }, []);
+  const setHlsAdFilter = useCallback((on: boolean) => {
+    setP((s) => ({ ...s, hlsAdFilter: on }));
+    // Rust 侧不持久化该开关，默认关闭；把手势之外的每次变更都同步到媒体层。
+    void api.hlsAdFilterSet(on).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+  }, []);
   const setHoldSlowEnabled = useCallback((on: boolean) => {
     setP((s) => ({ ...s, holdSlowEnabled: on }));
   }, []);
@@ -1484,6 +1526,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     enhanceStrength: p.enhanceStrength, setEnhanceStrength,
     skipIntroSecs: p.skipIntroSecs, setSkipIntroSecs,
     skipOutroSecs: p.skipOutroSecs, setSkipOutroSecs,
+    hlsAdFilter: p.hlsAdFilter, setHlsAdFilter,
     holdSlowEnabled: p.holdSlowEnabled, setHoldSlowEnabled,
     hiddenPlaybackButtons: p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     oledGuard: p.oledGuard, setOledGuard,
@@ -1514,6 +1557,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     p.enhanceStrength, setEnhanceStrength,
     p.skipIntroSecs, setSkipIntroSecs,
     p.skipOutroSecs, setSkipOutroSecs,
+    p.hlsAdFilter, setHlsAdFilter,
     p.holdSlowEnabled, setHoldSlowEnabled,
     p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     p.oledGuard, setOledGuard,

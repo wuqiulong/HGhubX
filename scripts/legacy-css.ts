@@ -178,7 +178,7 @@ export const legacyValueFallbacks: PostcssPlugin = {
   },
 };
 
-// Minimal Chrome 60 fallbacks for shared startup/agreement markup bundled into TV builds.
+// Minimal legacy Chromium (52+) fallbacks for shared startup/agreement markup bundled into TV builds.
 // TV-specific flex-gap fallbacks live in `tv.css`, `player.css`, and `search.css`.
 const TV_COMPATIBILITY_CSS = [
   "*, *::before, *::after { box-sizing:border-box; }",
@@ -448,7 +448,7 @@ export function legacyCss(options: LegacyCssOptions = {}): Plugin {
         }).code;
       };
 
-      // TV edition: single Chrome 60 stylesheet with static <link rel="stylesheet">.
+      // TV edition: single legacy Chromium (52+) stylesheet with static <link rel="stylesheet">.
       if (isTv) {
         for (const asset of cssAssets) {
           const source = typeof asset.source === "string"
