@@ -1,7 +1,7 @@
 import { invoke, type Channel } from "@tauri-apps/api/core";
 import { tracePlayback } from "../diagnostics/playbackDiagnostics";
 import type {
-  AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
+  AccountHistoryPage, AccountIdentity, AccountSnapshot, CommentPage, Detail, HotSearchVideo, HotTagItem, Paged, PlayInfo, Post, PostCategory, RankItem, SourceCategory, SourcePlaybackCapabilities, TagGroup, TopicCard, TopicDetail, User, UserDirectory, UserProfile, VideoCard,
 } from "./types";
 import type {
   LanConnectResult,
@@ -144,7 +144,7 @@ export const logLine = (msg: string): Promise<void> => {
 
 /** 只读命令：链路抖动时可以安全重试一次；写操作绝不重试（避免重复提交） */
 const READ_ONLY = new Set([
-  "api_me", "api_account_history", "api_feed", "api_original_videos", "api_category", "api_rank", "api_search",
+  "api_me", "api_account_history", "api_feed", "api_original_videos", "api_category", "api_categories", "api_rank", "api_search",
   "api_posts", "api_post", "api_post_comments", "api_video", "api_play", "api_comments",
   "api_topics", "api_topic", "api_tags", "api_hot_tags", "api_tag_videos", "api_search_hot",
   "api_post_playback", "api_post_categories", "api_post_category", "api_post_tag", "api_related", "api_following", "api_user", "api_user_stats", "api_user_videos", "api_popular_authors",
@@ -172,7 +172,13 @@ function makeApiError(classified: ClassifiedApiError): ApiCallError {
   err.code = classified.code;
   err.reasonCode = classified.reasonCode;
   err.networkish = classified.networkish;
+  if (classified.needsSiteAccess) err.needsSiteAccess = true;
   return err;
+}
+
+function apiDiagnostic(cmd: string, error: ClassifiedApiError) {
+  const status = error.status !== null && /^[1-5]\d{2}$/.test(error.status) ? error.status : null;
+  return { cmd, code: error.code, status, networkish: error.networkish, needs_site_access: error.needsSiteAccess === true };
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -188,16 +194,16 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
       throw makeApiError(first);
     }
     const switchedMidCall = sourceChangeEpoch !== startSourceEpoch;
-    // 完整底层原因写入 debug.log；诊断日志记录代号与脱敏摘要；界面统一展示代号与原因
-    logLine(`[api] ${cmd} [${first.code}] → ${typeof e === "string" ? e : first.logSummary}`);
-    tracePlayback("api.fail", { cmd, code: first.code, err: first.logSummary, status: first.status, networkish: first.networkish });
+    // 两种日志只记录固定分类；请求方仍收到原有的用户提示和错误属性。
+    logLine(`[api] ${cmd} [${first.code}] failed`);
+    tracePlayback("api.fail", apiDiagnostic(cmd, first));
     if (!switchedMidCall) {
       notifyNet({ ok: false, cmd, msg: first.message, networkish: first.networkish || first.status === "403" });
     }
     // 线路可能正被自动切走：给切换留一点时间，只读请求重试一次，用户就不用看见这条错误
-    if (first.networkish && READ_ONLY.has(cmd) && !switchedMidCall) {
+    if (first.networkish && READ_ONLY.has(cmd) && !switchedMidCall && args?.interactive !== true) {
       logLine(`[api] ${cmd} [${first.code}] transient network error, retrying once in 1.2s`);
-      tracePlayback("api.retry", { cmd, code: first.code, err: first.logSummary });
+      tracePlayback("api.retry", apiDiagnostic(cmd, first));
       await new Promise((r) => setTimeout(r, 1200));
       if (sourceChangeEpoch !== startSourceEpoch) {
         throw makeApiError(classifyApiError("SRC_CANCELLED"));
@@ -213,8 +219,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
         if (second.code === "SRC_CANCELLED") {
           throw makeApiError(second);
         }
-        logLine(`[api] ${cmd} [${second.code}] retry failed → ${typeof e2 === "string" ? e2 : second.logSummary}`);
-        tracePlayback("api.retry_failed", { cmd, code: second.code, err: second.logSummary, status: second.status });
+        logLine(`[api] ${cmd} [${second.code}] retry failed`);
+        tracePlayback("api.retry_failed", apiDiagnostic(cmd, second));
         throw makeApiError(second);
       }
     }
@@ -343,6 +349,8 @@ export const api = {
   topic: (slug: string, page = 1, size = 20) => call<TopicDetail>("api_topic", { slug, page, size }),
   tags: () => call<{ categories: TagGroup[] }>("api_tags"),
   hotTags: () => call<{ items: HotTagItem[] }>("api_hot_tags"),
+  /** Runtime categories; `supported: false` when the plugin does not implement `categories()`. */
+  categories: () => call<{ items: SourceCategory[]; supported?: boolean }>("api_categories"),
   tagVideos: (tag: string, page = 1, size = 20, sort: string = "latest") =>
     call<Paged<VideoCard>>("api_tag_videos", { tag, page, size, sort }),
   postTag: (tag: string, page = 1, size = 20) =>
@@ -376,10 +384,12 @@ export const api = {
     call<Paged<Post>>("api_posts", { page, size, sort: sort ?? null }),
   post: (id: number) => call<Post & { content?: string; video_url?: string }>("api_post", { id }),
   /** 帖子视频：详情里 video_url 为空时，由 playback 接口下发地址（可能多段）。 */
-  postPlayback: (id: number) => call<{ mode?: number; videos?: { index: number; url: string }[] }>("api_post_playback", { id }),
+  postPlayback: (id: number, interactive = false) =>
+    call<{ mode?: number; videos?: { index: number; url: string }[] }>("api_post_playback", interactive ? { id, interactive } : { id }),
 
   video: (id: number) => call<Detail>("api_video", { id }),
-  play: (id: number, ep: number) => call<PlayInfo>("api_play", { id, ep }),
+  play: (id: number, ep: number, interactive = false) =>
+    call<PlayInfo>("api_play", interactive ? { id, ep, interactive } : { id, ep }),
 
   comments: (id: number, ep: number, page = 1, size = 20) =>
     call<CommentPage>("api_comments", { id, ep, page, size }),
@@ -485,15 +495,23 @@ export const api = {
     call<SourceTestOutcome>("source_test", { id, query: query ?? null }),
   sourceCookieStatus: (id: string) =>
     call<SourceCookieStatus>("source_cookie_status", { id }),
+  sourceCookieListAll: () =>
+    call<SourceCookieOverviewItem[]>("source_cookie_list_all"),
   sourceImportCookies: (id: string, raw: string) =>
     call<SourceCookieStatus>("source_import_cookies", { id, raw }),
-  sourceClearCookies: (id: string) =>
-    call<SourceCookieStatus>("source_clear_cookies", { id }),
+  sourceClearCookies: (id: string, origin?: string | null) =>
+    call<SourceCookieStatus>("source_clear_cookies", { id, origin: origin ?? null }),
+  sourceClearAllCookies: () =>
+    call<void>("source_clear_all_cookies"),
   sourceVerifySite: (id: string) =>
     call<SourceSiteVerifyResult>("source_verify_site", { id }),
+  browserVerifyFocus: () => invoke<void>("browser_verify_focus"),
+  browserVerifyCancel: () => invoke<void>("browser_verify_cancel"),
+  browserVerifyConfirm: () => invoke<boolean>("browser_verify_confirm"),
+  browserVerifyReload: () => invoke<boolean>("browser_verify_reload"),
+  browserVerifyBounds: (x: number, y: number, width: number, height: number) =>
+    invoke<void>("browser_verify_bounds", { x, y, width, height }),
   sourceTakeDeepLink: () => call<string | null>("source_take_deep_link"),
-  sourceOpenBrowser: (sourceId: string, labels: SourceBrowserLabels) =>
-    call<SourceBrowserLaunch>("source_open_browser", { sourceId, labels }),
   sourceBrowserFetchComplete: (requestId: string, token: string, result: BrowserFetchBridgeResult) =>
     call<void>("source_browser_fetch_complete", { requestId, token, result }),
   sourceLanPushStart: async () => {
@@ -582,14 +600,17 @@ export const api = {
   lanPushSources: (
     sessionId: string,
     sourceIds: string[],
-    opts?: { overwriteConflicts?: boolean | null; activateFirstIfNone?: boolean | null },
+    opts?: { overwriteConflicts?: boolean | null; activateFirstIfNone?: boolean | null; includeCookies?: boolean | null },
   ) =>
     call<LanSourceTransferReport>("lan_push_sources", {
       sessionId,
       sourceIds,
       overwriteConflicts: opts?.overwriteConflicts ?? null,
       activateFirstIfNone: opts?.activateFirstIfNone ?? null,
+      includeCookies: opts?.includeCookies ?? null,
     }),
+  lanPushSourceCookies: (sessionId: string, sourceId: string) =>
+    call<LanCookiePushReport>("lan_push_source_cookies", { sessionId, sourceId }),
   lanPullSources: (
     sessionId: string,
     sourceIds: string[],
@@ -887,7 +908,7 @@ export type SourceCapabilities = {
   search: boolean;
   catalog: { categories: boolean; topics?: boolean; tags: boolean; rankings: boolean; authors?: boolean };
   detail: { episodes: boolean; related: boolean; comments: boolean };
-  playback: { hls: boolean; mp4: boolean; subtitles: boolean };
+  playback: SourcePlaybackCapabilities;
   posts: boolean;
   account: boolean;
   lines: boolean;
@@ -921,18 +942,18 @@ export type SourceStateSnapshot = {
   sources: InstalledSourceSummary[];
 };
 
-export type SourceBrowserLabels = {
-  back: string;
-  reload: string;
-  close: string;
-};
-
-export type SourceBrowserLaunch = {
-  mode: "native" | "android_bridge" | string;
-  url?: string;
-  title?: string;
-  allowedOrigins?: string[];
-};
+export function hasBrowsableSourceOrigin(origins: readonly string[] | null | undefined): boolean {
+  if (!origins || origins.length === 0) return false;
+  for (const raw of origins) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("https://") && !lower.startsWith("https://*.")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export type BrowserFetchBridgeResult = {
   ok: boolean;
@@ -941,6 +962,7 @@ export type BrowserFetchBridgeResult = {
   value?: string;
   loadSeq?: number;
   userCancelled?: boolean;
+  userConfirmed?: boolean;
   hiddenOnNav?: boolean;
   cookies: Record<string, string>;
   error?: string;
@@ -962,6 +984,15 @@ export type SourceTestOutcome = {
   error?: string | null;
 };
 
+export type SourceCookieOriginSummary = {
+  origin: string;
+  count: number;
+  cookieNames: string[];
+  hasClearance: boolean;
+  source: "browser" | "manual" | "auto" | "lan" | string;
+  updatedAt: number;
+};
+
 export type SourceCookieStatus = {
   cookieCount: number;
   manualCount: number;
@@ -969,6 +1000,29 @@ export type SourceCookieStatus = {
   hasClearance: boolean;
   hasLearnedUa: boolean;
   preferBrowser: boolean;
+  updatedAt?: number | null;
+  origins?: SourceCookieOriginSummary[];
+};
+
+export type SourceCookieOverviewItem = {
+  sourceId: string;
+  sourceName: string;
+  status: SourceCookieStatus;
+};
+
+export type SourceCookiesUpdatedEvent = {
+  sourceId: string | null;
+  sourceName?: string | null;
+  fromLan: boolean;
+  fromName?: string | null;
+  cookieCount: number;
+  originCount?: number;
+};
+
+export type LanCookiePushReport = {
+  sourceId: string;
+  cookieCount: number;
+  originCount: number;
 };
 
 export type SourceSiteVerifyResult = {

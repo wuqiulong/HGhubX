@@ -11,7 +11,7 @@ import {
 } from "../api/api";
 import { exitDocumentFullscreen, getFullscreenElement } from "../lib/fullscreen";
 import { setSiteOrigin } from "../lib/siteOrigin";
-import { extractSourceChangedSnapshot, isSourceStateSnapshot } from "../lib/sourceEvents";
+import { applySourceCatalogChange, extractSourceChangedSnapshot, isSourceStateSnapshot, mergeSourceCatalogSnapshot, SOURCE_CATALOG_CHANGED_EVENT } from "../lib/sourceEvents";
 import { setActiveCoverAspectSource } from "../ui/coverFit";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "../lib/securityMode";
 import {
@@ -916,6 +916,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       loadedSourceRevsRef.current = nextRevs;
       loadedSourceIdRef.current = nextSourceId;
       loadedSourceRevRef.current = nextSourceRev;
+      const sameSourceUpdated =
+        prevSourceId !== undefined &&
+        prevSourceId !== null &&
+        prevSourceId === nextSourceId &&
+        prevSourceRev !== nextSourceRev;
       const sourceChanged = prevSourceId !== undefined && (prevSourceId !== nextSourceId || prevSourceRev !== nextSourceRev);
       const shouldBump = pendingEpochBumpRef.current || sourceChanged;
       pendingEpochBumpRef.current = false;
@@ -923,9 +928,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       accountRef.current.setAccountEnabled(nextSource ? !!nextSource.capabilities.account : false);
       accountRef.current.setAccountFeatures(resolveAccountFeatures(nextSource));
       accountRef.current.setSilentReloginEnabled(canSilentReloginForSource(nextSource));
+      if (sameSourceUpdated) {
+        accountRef.current.resetUnsupported();
+      }
       setActiveCoverAspectSource(nextSourceId, nextSource?.coverAspect ?? null);
       markSourceReady();
-      setSourceState(snap);
+      setSourceState(prev => bumpEpoch ? snap : mergeSourceCatalogSnapshot(prev, snap));
       if (shouldBump) {
         setLineEpoch((n) => n + 1);
       }
@@ -973,8 +981,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       loadSourceState(true);
     };
+    const onCatalogChanged = (event: Event) => setSourceState(prev => applySourceCatalogChange(prev, event));
     window.addEventListener("hg:source-changed", onSourceChanged);
-    return () => window.removeEventListener("hg:source-changed", onSourceChanged);
+    window.addEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
+    return () => {
+      window.removeEventListener("hg:source-changed", onSourceChanged);
+      window.removeEventListener(SOURCE_CATALOG_CHANGED_EVENT, onCatalogChanged);
+    };
   }, [applySourceSnapshot, loadSourceState]);
 
   const sourceStateRef = useRef(sourceState);
