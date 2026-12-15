@@ -1,15 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../shared/api/api";
-import { tr, trDynamic } from "../shared/i18n";
+import { N_, tr } from "../shared/i18n";
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import type { Detail } from "../shared/api/types";
 import type { TvContent, TvProgress } from "./model";
 import { useTvDisplay } from "./display";
 import { useTvActions, useTvSource } from "./TvProvider";
 import { focusElement, useRemoteScope } from "./remote";
-import { TvCoverImg, TvModal } from "./ui";
-import { detailContent, failureMessage, postParts, videoParts, type TvPart } from "./player/content";
+import { TvCoverImg, TvModal, useTvLanCookieSync } from "./ui";
+import { detailContent, postParts, videoParts, type TvPart } from "./player/content";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../shared/lib/demoSource";
+import { formatTvDisplayError, useTvAutoRetryOnCookies, type TvDisplayError } from "./siteAccessError";
 import TvHandoffModal from "./TvHandoffModal";
 import "./player/player.css";
 
@@ -26,18 +27,14 @@ type Props = {
 
 type Loaded = { request: string; content: TvContent; parts: TvPart[] };
 
-function cleanFailure(cause: unknown, fallback: string): string {
-  const raw = failureMessage(cause, fallback).replace(/^Error:\s*/i, "").trim();
-  return raw ? trDynamic(raw) : fallback;
-}
-
 export default function DetailPage({ content, sourceKey, progress, favorite, onFavorite, onPlay, onBack, onMetadata }: Props) {
   const { activeSource } = useTvSource();
   const { notifySyncNotice } = useTvActions();
+  const openLanCookieSync = useTvLanCookieSync();
   const display = useTvDisplay();
   const preferences = useContentPreferences();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  const [error, setError] = useState("");
+  const [loadError, setErrorState] = useState<(TvDisplayError & { request: string; transport: number; favorite?: boolean }) | null>(null);
   const allowPosts = !activeSource || activeSource.capabilities.posts;
   const allowEpisodes = !activeSource || activeSource.capabilities.detail.episodes;
   const allowPlayback = !activeSource || hasPlaybackCapability(activeSource.capabilities);
@@ -56,6 +53,8 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   const key = `${content.kind}:${content.id}`;
   const sourceReady = !!sourceKey.split("@")[0];
   const request = `${sourceKey}:${key}:${preferences.revision}:${retry}`;
+  const errorState = loadError?.request === request && loadError.transport === transportEpoch.current ? loadError : null;
+  const error = errorState?.message ?? "";
   const latest = useRef({ request, onMetadata }); latest.current = { request, onMetadata };
   const displayed = sourceReady && loaded?.request === request ? loaded : null;
   const item = displayed?.content ?? { ...content, title: tr("tv.loadingFromCurrentSource"), cover: "", description: undefined, score: undefined };
@@ -76,11 +75,11 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
   useEffect(() => {
     let alive = true;
     const transport = transportEpoch.current;
-    setError("");
+    setErrorState(null);
     const current = () => alive && latest.current.request === request && transport === transportEpoch.current;
     if (!sourceReady || preferences.blockReason(content.tags)) return;
     if (content.kind === "post" && !allowPosts) {
-      setError(tr("tv.currentSourceDoesNotSupportPosts"));
+      setErrorState({ message: tr("tv.currentSourceDoesNotSupportPosts"), needsSiteAccess: false, request, transport });
       return;
     }
     void (async () => {
@@ -102,9 +101,24 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
         if (!parts.length) throw new Error(tr("tv.noPlayableVideoSegmentsConfirmedPlease"));
         setLoaded({ request, content: resolved, parts });
       }
-    })().catch(cause => { if (current()) setError(cleanFailure(cause, tr("tv.failedToLoadDetailsPleaseRetry"))); });
+    })().catch(cause => { if (current()) setErrorState({ ...formatTvDisplayError(cause, N_("tv.failedToLoadDetailsPleaseRetry")), request, transport }); });
     return () => { alive = false; };
   }, [request, allowPosts]);
+
+  useTvAutoRetryOnCookies({
+    enabled: Boolean(errorState?.needsSiteAccess && !errorState.favorite) && !blocked && !synopsis && !handoffOpen,
+    activeSourceId: activeSource?.id ?? null,
+    isCurrent: () => errorState?.transport === transportEpoch.current,
+    onRetry: () => setRetry(value => value + 1),
+  });
+
+  useEffect(() => {
+    if (!errorState?.needsSiteAccess || !openLanCookieSync || blocked) return;
+    const frame = window.requestAnimationFrame(() => {
+      focusElement(document.querySelector<HTMLButtonElement>(`[data-tv-focus="detail:${key}:sync-cookies"]`));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [errorState?.needsSiteAccess, openLanCookieSync, blocked, key]);
 
   useLayoutEffect(() => {
     const el = descRef.current;
@@ -154,9 +168,14 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
 
   const toggleFavorite = async () => {
     if ((!displayed && !(blocked && favorite)) || favoritePending) return;
+    const transport = transportEpoch.current;
     setFavoritePending(true);
     try { await onFavorite(displayed?.content ?? content); }
-    catch (cause) { setError(cleanFailure(cause, tr("tv.failedToSaveFavoritePleaseRetry"))); }
+    catch (cause) {
+      if (latest.current.request === request && transportEpoch.current === transport) {
+        setErrorState({ ...formatTvDisplayError(cause, N_("tv.failedToSaveFavoritePleaseRetry")), request, transport, favorite: true });
+      }
+    }
     finally { setFavoritePending(false); }
   };
 
@@ -283,8 +302,18 @@ export default function DetailPage({ content, sourceKey, progress, favorite, onF
           {error ? (
             <div className="tv-detail-message" role="alert">
               <p>{error}</p>
-              <div data-tv-region="detail-retry">
-                <button data-tv-focus={`detail:${key}:retry`} onClick={() => setRetry(value => value + 1)}>
+              <div className="tv-detail-actions" data-tv-region="detail-retry">
+                {errorState?.needsSiteAccess && openLanCookieSync && (
+                  <button
+                    type="button"
+                    className="tv-primary"
+                    data-tv-focus={`detail:${key}:sync-cookies`}
+                    onClick={openLanCookieSync}
+                  >
+                    {tr("tv.syncCookiesFromPhoneOrPc")}
+                  </button>
+                )}
+                <button type="button" data-tv-focus={`detail:${key}:retry`} onClick={() => setRetry(value => value + 1)}>
                   {tr("common.retry")}
                 </button>
               </div>

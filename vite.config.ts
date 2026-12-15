@@ -456,18 +456,19 @@ function tvBundleSlimPlugin(): Plugin {
     apply: "build",
     enforce: "pre",
     async buildStart() {
-      // 1. Emit Chrome 60-compatible classic UMD hls.light.min.js asset (exposes window.Hls).
+      // 1. Emit Chrome 52-compatible classic UMD hls.min.js asset (exposes window.Hls,
+      // including AudioTrackController/AudioStreamController for #EXT-X-MEDIA:TYPE=AUDIO).
       const hlsRaw = readFileSync(
-        path.join(projectRoot, "node_modules/hls.js/dist/hls.light.min.js"),
+        path.join(projectRoot, "node_modules/hls.js/dist/hls.min.js"),
         "utf8",
       );
-      const hlsCompiled = await transformWithEsbuild(hlsRaw, "hls.light.min.js", {
+      const hlsCompiled = await transformWithEsbuild(hlsRaw, "hls.min.js", {
         loader: "js",
-        target: "chrome60",
+        target: "chrome52",
         minify: true,
       });
       hlsAsset = {
-        fileName: `assets/hls.light.${hash8(hlsCompiled.code)}.min.js`,
+        fileName: `assets/hls.${hash8(hlsCompiled.code)}.min.js`,
         source: hlsCompiled.code,
       };
 
@@ -500,7 +501,7 @@ function tvBundleSlimPlugin(): Plugin {
         return stubs.get(id.slice("\0tv-stub:".length)) ?? null;
       }
       if (id === TV_HLS_LOADER_ID) {
-        const fileName = hlsAsset?.fileName ?? "assets/hls.light.min.js";
+        const fileName = hlsAsset?.fileName ?? "assets/hls.min.js";
         return `
 let pending = null;
 export function loadTvHls() {
@@ -569,6 +570,10 @@ export function loadTvHls() {
   };
 }
 
+// Android 7.1 / WebView 52 lacks Object.getOwnPropertyDescriptors, which esbuild's TV IIFE preamble captures above legacyRuntime.ts.
+const TV_PRE_BUNDLE_SHIM =
+  '<script>if(!Object.getOwnPropertyDescriptors){Object.defineProperty(Object,"getOwnPropertyDescriptors",{configurable:true,writable:true,value:function(t){if(t==null)throw new TypeError("Cannot convert undefined or null to object");var o=Object(t),r={};function d(k){var x=Object.getOwnPropertyDescriptor(o,k);if(x!==undefined)Object.defineProperty(r,k,{value:x,enumerable:true,configurable:true,writable:true});}Object.getOwnPropertyNames(o).forEach(d);if(Object.getOwnPropertySymbols)Object.getOwnPropertySymbols(o).forEach(d);return r;}});}</script>';
+
 function tvClassicScriptPlugin(): Plugin {
   return {
     name: "hghubx-tv-classic-script",
@@ -576,12 +581,12 @@ function tvClassicScriptPlugin(): Plugin {
     enforce: "post",
     transformIndexHtml(html) {
       // Classic IIFE entry avoids <script type="module"> (Chromium 61+) and dynamic import() (Chromium 63+),
-      // letting TV builds run down to Tauri 2's IPC protocol floor (Chromium 60).
+      // letting TV builds run down to Android 7.1 WebView (Chromium 52) alongside scripts/patch-tv-apk.py.
       return html
         .replace(/<link\s+rel="modulepreload"[^>]*>\s*/gi, "")
         .replace(
           /<script\s+type="module"(?:\s+crossorigin)?\s+src="([^"]+)"><\/script>/gi,
-          '<script defer src="$1"></script>',
+          `${TV_PRE_BUNDLE_SHIM}\n    <script defer src="$1"></script>`,
         );
     },
   };
@@ -591,8 +596,8 @@ const HLS_WORKER_DEV_FILE = "assets/hls.worker.js";
 
 /**
  * Emit `hls.js/dist/hls.worker.js` as a standalone static asset for Standard builds
- * (and serve it in Vite dev) so `hls.light.mjs` runs MPEG-TS/fMP4 transmuxing off the
- * main thread via `config.workerPath`. TV builds already use UMD `hls.light.min.js`
+ * (and serve it in Vite dev) so `hls.mjs` runs MPEG-TS/fMP4 transmuxing off the
+ * main thread via `config.workerPath`. TV builds already use UMD `hls.min.js`
  * with its embedded blob worker and leave `__HGHUBX_HLS_WORKER_PATH__` empty.
  */
 function hlsWorkerAssetPlugin(isBuild: boolean): Plugin {
@@ -695,7 +700,7 @@ export default defineConfig(({ mode, command }) => {
         },
         {
           find: /^hls\.js$/,
-          replacement: "hls.js/dist/hls.light.mjs",
+          replacement: "hls.js/dist/hls.mjs",
         },
       ],
     },
@@ -705,7 +710,7 @@ export default defineConfig(({ mode, command }) => {
       ...(isTv ? [tvBundleSlimPlugin()] : [hlsWorkerAssetPlugin(isBuild), standardCssLayerPlugin(), iosDuoPrepare, androidMd3Prepare]),
       react(),
       tailwindcss({ optimize: false }),
-      legacyCss(isTv ? { chrome: 60 } : { chrome: 66, safari: 13 }),
+      legacyCss(isTv ? { chrome: 52 } : { chrome: 66, safari: 13 }),
       ...(isTv ? [tvClassicScriptPlugin()] : [iosDuoEmit, androidMd3Emit]),
     ],
     clearScreen: false,
@@ -728,9 +733,10 @@ export default defineConfig(({ mode, command }) => {
     },
     build: {
       // 标准版面向老 Android WebView（Chromium 66）与 iOS 13/14；#138 三设备实测的组合。
-      // TV 版全量从本地 APK 加载且无路由懒分包需求，单包经典脚本下探至 Tauri 2 IPC 协议下限 Chromium 60。
-      target: isTv ? "chrome60" : ["chrome66", "safari14.1"],
-      cssTarget: isTv ? "chrome60" : ["chrome66", "safari13"],
+      // TV 版全量从本地 APK 加载且无路由懒分包需求，单包经典脚本下探至 Android 7.1 系统 WebView（Chromium 52），
+      // 由 esbuild 降级 async/await、对象展开与可选链，并配合 scripts/patch-tv-apk.py 改写 Tauri IPC 引导脚本。
+      target: isTv ? "chrome52" : ["chrome66", "safari14.1"],
+      cssTarget: isTv ? "chrome52" : ["chrome66", "safari13"],
       // 保持单一主样式表（`ios-duo` 与 `md3` 仍作为按需独立资产发射）：本地 WebView 资产无网络分包收益，
       // 且 `cssCodeSplit: true` 会在进入设置页时并发插入 6 份 `<link rel="stylesheet">` 到已激活样式表之前，
       // 在 Android 12 / MIUI 13 旧版 WebView 触发样式重算与拦截并发闪退。

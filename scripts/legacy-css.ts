@@ -148,6 +148,22 @@ export const legacyValueFallbacks: PostcssPlugin = {
   postcssPlugin: "hghubx-legacy-values",
   Once(root) {
     root.walkDecls(declaration => {
+      const prop = declaration.prop.toLowerCase();
+      // Chromium 85-110 Android System WebView (e.g. WebView 92/96 on Android 11-13)
+      // crashes in Blink GestureManager::HandleGestureTap -> TextFragmentHandler::IsOverTextFragment
+      // -> HitTestResult::GetPosition() with CHECK(!DisplayLockUtilities::NearestLockedExclusiveAncestor)
+      // (SIGTRAP) when a tap handler hides the tapped layer with `content-visibility: hidden`
+      // (or locks subtrees with `content-visibility: auto`). Modern engines (>= Chrome 111 /
+      // Safari 16.2) receive the unmodified modern stylesheet; strip display-locking only on the
+      // legacy CSS track while keeping `visibility: hidden; contain: strict; pointer-events: none`.
+      if (
+        (prop === "content-visibility" && /^(?:hidden|auto)\b/i.test(declaration.value.trim())) ||
+        prop === "contain-intrinsic-size" ||
+        prop.startsWith("contain-intrinsic-")
+      ) {
+        declaration.remove();
+        return;
+      }
       if (/dv[hw]\b/.test(declaration.value)) {
         declaration.cloneBefore({ value: declaration.value.replace(/dv([hw])\b/g, "v$1") });
       }
@@ -178,7 +194,7 @@ export const legacyValueFallbacks: PostcssPlugin = {
   },
 };
 
-// Minimal Chrome 60 fallbacks for shared startup/agreement markup bundled into TV builds.
+// Minimal legacy Chromium (52+) fallbacks for shared startup/agreement markup bundled into TV builds.
 // TV-specific flex-gap fallbacks live in `tv.css`, `player.css`, and `search.css`.
 const TV_COMPATIBILITY_CSS = [
   "*, *::before, *::after { box-sizing:border-box; }",
@@ -448,7 +464,7 @@ export function legacyCss(options: LegacyCssOptions = {}): Plugin {
         }).code;
       };
 
-      // TV edition: single Chrome 60 stylesheet with static <link rel="stylesheet">.
+      // TV edition: single legacy Chromium (52+) stylesheet with static <link rel="stylesheet">.
       if (isTv) {
         for (const asset of cssAssets) {
           const source = typeof asset.source === "string"

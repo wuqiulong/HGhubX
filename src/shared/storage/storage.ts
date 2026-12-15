@@ -24,6 +24,7 @@ export const STORAGE_KEYS = {
   backgroundPlay: "hghubx_bg_play_v1",
   autoPip: "hghubx_auto_pip_v1",
   sourceCoverAspect: "hghubx_source_cover_aspect_v1",
+  portraitDock: "hghubx_portrait_dock",
 } as const;
 
 type StorageKey = typeof STORAGE_KEYS[keyof typeof STORAGE_KEYS];
@@ -285,5 +286,70 @@ export function writeAutoPip(enabled: boolean): void {
     localStorage.setItem(STORAGE_KEYS.autoPip, enabled ? "1" : "0");
   } catch {
     /* 隐私模式或存储受限时保持内存态生效 */
+  }
+}
+
+export type PortraitDockSide = "left" | "right";
+export type PortraitDockPref = {
+  side: PortraitDockSide;
+  xRatio: number;
+};
+
+/** 读取桌面端竖屏高度最大化模式的水平停靠偏好；无记录、内容损坏或存储受限时返回 null。 */
+export function readPortraitDockPref(): PortraitDockPref | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.portraitDock);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const side = record.side === "left" || record.side === "right" ? record.side : null;
+    const xRatio = typeof record.xRatio === "number" && Number.isFinite(record.xRatio)
+      ? Math.max(0, Math.min(1, record.xRatio))
+      : null;
+    if (!side || xRatio === null) return null;
+    return { side, xRatio };
+  } catch {
+    return null;
+  }
+}
+
+/** 写入桌面端竖屏高度最大化模式的水平停靠偏好；存储异常时静默忽略。 */
+export function writePortraitDockPref(pref: PortraitDockPref): void {
+  const side: PortraitDockSide = pref.side === "left" ? "left" : "right";
+  const xRatio = Number.isFinite(pref.xRatio)
+    ? Math.round(Math.max(0, Math.min(1, pref.xRatio)) * 10000) / 10000
+    : (side === "left" ? 0 : 1);
+  try {
+    localStorage.setItem(STORAGE_KEYS.portraitDock, JSON.stringify({ side, xRatio }));
+  } catch {
+    /* 隐私模式或存储受限时保持内存态生效 */
+  }
+}
+
+/** 清理指定视频源缓存的首页/标签总页数（同源更新、覆盖、回滚或移除后从第 1 页重新探索）。 */
+export function clearHomePagesForSource(sourceId: string): void {
+  const sid = sourceId.trim();
+  if (!sid) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.homePages);
+    if (raw === null) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const feedKey = `feed:${sid}`;
+    const tagPrefix = `tag:${sid}:`;
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k === feedKey || k.startsWith(tagPrefix)) {
+        changed = true;
+      } else {
+        next[k] = v;
+      }
+    }
+    if (!changed) return;
+    localStorage.setItem(STORAGE_KEYS.homePages, JSON.stringify(next));
+  } catch {
+    /* 存储受限或内容损坏时保持原值 */
   }
 }

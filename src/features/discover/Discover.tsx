@@ -10,6 +10,7 @@ import { Masonry, MediaCard, VirtualMediaGrid } from "../../shared/ui/cards";
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { InplaceSearch, useInplaceSearchShortcut } from "../search/InplaceSearch";
 import { Empty, Img, PosterGridSkeleton } from "../../shared/ui/ui";
+import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { HorizontalShelf } from "../../shared/ui/HorizontalShelf";
 import { LocalSearchInput } from "../../shared/ui/LocalSearchInput";
 import { IBack, IFireF, ILayers, IPin, IPinF, IRefresh, ISearch, ITag } from "../../shared/ui/icons";
@@ -28,11 +29,23 @@ const TAG_METRIC_MAX_PAGES = 30;
 
 const DISCOVERY_STORAGE_PREFIX = "hghubx_discovery_cache_v1:";
 const DISCOVERY_MEMORY_LIMIT = 16;
-const discoveryMemoryCache = new Map<string, unknown>();
+const DISCOVERY_FRESH_MS = 60_000;
+type DiscoveryCacheEntry<T = unknown> = { data: T; loadedAt: number };
+let discoveryCacheGen = 0;
+const discoveryMemoryCache = new Map<string, DiscoveryCacheEntry>();
+const discoveryInflight = new Map<string, Promise<unknown>>();
 
-function rememberDiscoveryCache(cacheKey: string, data: unknown): void {
+if (typeof window !== "undefined") {
+  window.addEventListener("hg:proxy-changed", () => {
+    discoveryCacheGen += 1;
+    discoveryMemoryCache.clear();
+    discoveryInflight.clear();
+  });
+}
+
+function rememberDiscoveryCache(cacheKey: string, entry: DiscoveryCacheEntry): void {
   if (discoveryMemoryCache.has(cacheKey)) discoveryMemoryCache.delete(cacheKey);
-  discoveryMemoryCache.set(cacheKey, data);
+  discoveryMemoryCache.set(cacheKey, entry);
   while (discoveryMemoryCache.size > DISCOVERY_MEMORY_LIMIT) {
     const oldest = discoveryMemoryCache.keys().next().value;
     if (oldest === undefined) break;
@@ -40,68 +53,88 @@ function rememberDiscoveryCache(cacheKey: string, data: unknown): void {
   }
 }
 
-function readDiscoveryCache<T>(baseKey: string, scopeKey: string): T | null {
+function readDiscoveryCache<T>(baseKey: string, scopeKey: string): DiscoveryCacheEntry<T> | null {
   const cacheKey = `${scopeKey}:${baseKey}`;
   if (discoveryMemoryCache.has(cacheKey)) {
-    const hit = discoveryMemoryCache.get(cacheKey) as T;
+    const hit = discoveryMemoryCache.get(cacheKey) as DiscoveryCacheEntry<T>;
     rememberDiscoveryCache(cacheKey, hit);
     return hit;
   }
   try {
     const raw = localStorage.getItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { scopeKey?: unknown; data?: T } | null;
+    const parsed = JSON.parse(raw) as { scopeKey?: unknown; data?: T; loadedAt?: unknown } | null;
     if (!parsed || typeof parsed !== "object" || parsed.scopeKey !== scopeKey || !("data" in parsed)) {
       return null;
     }
-    const data = parsed.data as T;
-    rememberDiscoveryCache(cacheKey, data);
-    return data;
+    const loadedAt = typeof parsed.loadedAt === "number" && Number.isFinite(parsed.loadedAt) && parsed.loadedAt > 0
+      ? parsed.loadedAt
+      : 0;
+    const entry: DiscoveryCacheEntry<T> = { data: parsed.data as T, loadedAt };
+    rememberDiscoveryCache(cacheKey, entry);
+    return entry;
   } catch {
     return null;
   }
 }
 
-function writeDiscoveryCache<T>(baseKey: string, scopeKey: string, data: T): void {
-  rememberDiscoveryCache(`${scopeKey}:${baseKey}`, data);
+function writeDiscoveryCache<T>(baseKey: string, scopeKey: string, data: T, loadedAt: number): void {
+  rememberDiscoveryCache(`${scopeKey}:${baseKey}`, { data, loadedAt });
   try {
-    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`, JSON.stringify({ scopeKey, data }));
+    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`, JSON.stringify({ scopeKey, data, loadedAt }));
   } catch { /* Storage may be unavailable or full. */ }
 }
 
 /** Retain cached/last good result on refresh (SWR), and never expose another source/line's data. */
 function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
   const { lineEpoch, activeSource } = useSourceState();
-  const scopeKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
+  const scopeKey = `${activeSource?.id ?? "default"}@${activeSource?.version ?? ""}@${activeSource?.installedAt ?? 0}:${lineEpoch}`;
   const key = `${scopeKey}:${baseKey}`;
   const [state, setState] = useState<{ key: string; data: T | null; loading: boolean; error: string }>(() => {
     const cached = readDiscoveryCache<T>(baseKey, scopeKey);
-    return { key, data: cached, loading: cached === null, error: "" };
+    return { key, data: cached?.data ?? null, loading: cached === null, error: "" };
   });
   const sequence = useRef(0);
   const busy = useRef(false);
   const requestRef = useRef(request);
   requestRef.current = request;
   const load = useCallback(async (manual = false) => {
+    const cached = readDiscoveryCache<T>(baseKey, scopeKey);
+    if (!manual && cached && cached.loadedAt > 0 && Date.now() - cached.loadedAt < DISCOVERY_FRESH_MS) {
+      setState({ key, data: cached.data, loading: false, error: "" });
+      return;
+    }
     if (busy.current) return;
     busy.current = true;
     const token = ++sequence.current;
-    const cached = readDiscoveryCache<T>(baseKey, scopeKey);
+    const startGen = discoveryCacheGen;
     setState(previous => {
-      const existing = previous.key === key && previous.data !== null ? previous.data : cached;
+      const existing = previous.key === key && previous.data !== null ? previous.data : cached?.data ?? null;
       return { key, data: existing, loading: manual || existing === null, error: "" };
     });
     try {
-      const data = await requestRef.current();
+      let pending = !manual ? (discoveryInflight.get(key) as Promise<T> | undefined) : undefined;
+      if (!pending) {
+        const promise = requestRef.current().finally(() => {
+          if (discoveryInflight.get(key) === promise) {
+            discoveryInflight.delete(key);
+          }
+        });
+        discoveryInflight.set(key, promise);
+        pending = promise;
+      }
+      const data = await pending;
+      if (discoveryCacheGen === startGen) {
+        writeDiscoveryCache(baseKey, scopeKey, data, Date.now());
+      }
       if (token === sequence.current) {
-        writeDiscoveryCache(baseKey, scopeKey, data);
         setState({ key, data, loading: false, error: "" });
       }
     } catch (error) {
       if (token === sequence.current) {
         const message = error instanceof Error ? error.message : tr("common.failedToLoadPleaseRetry");
         setState(previous => {
-          const existing = previous.key === key && previous.data !== null ? previous.data : cached;
+          const existing = previous.key === key && previous.data !== null ? previous.data : cached?.data ?? null;
           return {
             key,
             data: existing,
@@ -119,7 +152,7 @@ function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
     void load(false);
     return () => { sequence.current++; busy.current = false; };
   }, [load]);
-  const cached = state.key === key ? state.data : readDiscoveryCache<T>(baseKey, scopeKey);
+  const cached = state.key === key ? state.data : (readDiscoveryCache<T>(baseKey, scopeKey)?.data ?? null);
   return {
     data: cached,
     loading: state.key !== key ? cached === null : state.loading,
@@ -166,7 +199,9 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
         {loading && !items.length ? (
           <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : err && !items.length ? (
-          <Empty icon={<TopicIcon size={26} />} title={tr("discover.failedToLoadCollections")} sub={err} action={tr("common.retry")} onAction={load} />
+          <Empty icon={<TopicIcon size={26} />} title={tr("discover.failedToLoadCollections")} sub={err} action={tr("common.retry")} onAction={load}>
+            <ErrorRecoveryActions variant="surface" error={err} onRetry={() => void load()} className="mt-3" />
+          </Empty>
         ) : items.length ? (
           <div className={`grid gap-3.5 ${wide ? "grid-cols-[repeat(auto-fill,minmax(260px,1fr))]" : "grid-cols-2"}`}>
             {items.map((t, index) => (
@@ -345,7 +380,9 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
         {loading && !videos.length ? (
           <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : error && !videos.length ? (
-          <Empty icon={<TopicIcon size={26} />} title={tr("common.loadFailed")} sub={error} action={tr("common.retry")} onAction={() => void load(1, true)} />
+          <Empty icon={<TopicIcon size={26} />} title={tr("common.loadFailed")} sub={error} action={tr("common.retry")} onAction={() => void load(1, true)}>
+            <ErrorRecoveryActions variant="surface" error={error} onRetry={() => void load(1, true)} className="mt-3" />
+          </Empty>
         ) : videos.length ? (
           <Masonry videos={videos} scopeKey={slug} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map((x) => x.id), index: visible.findIndex((x) => x.id === v.id), title: topic?.title || name })} />
         ) : (
@@ -669,7 +706,9 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         {loading && !groups.length ? (
           <div className="flex justify-center py-12"><Loader className="w-8 h-8" /></div>
         ) : err && !groups.length ? (
-          <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadTags")} sub={err} action={tr("common.retry")} onAction={() => void refresh()} />
+          <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadTags")} sub={err} action={tr("common.retry")} onAction={() => void refresh()}>
+            <ErrorRecoveryActions variant="surface" error={err} onRetry={() => void refresh()} className="mt-3" />
+          </Empty>
         ) : groups.length ? (
           filterActive && filteredGroups.length === 0 ? (
             <Empty
@@ -1076,7 +1115,11 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
               serverOptions={listSorts} serverValue={orderSort} onServerChange={changeOrderSort} />
           </div>
         )}
-        {videoErr && !visibleVideos.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadVideos")} sub={videoErr} action={tr("common.retry")} onAction={() => void (localPaging ? loadAllVideos() : load("video", 1, true))} />}
+        {videoErr && !visibleVideos.length && (
+          <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadVideos")} sub={videoErr} action={tr("common.retry")} onAction={() => void (localPaging ? loadAllVideos() : load("video", 1, true))}>
+            <ErrorRecoveryActions variant="surface" error={videoErr} onRetry={() => void (localPaging ? loadAllVideos() : load("video", 1, true))} className="mt-3" />
+          </Empty>
+        )}
         {visibleVideos.length > 0 && <section className="mb-6">
           <div className="mb-3 flex items-center gap-2">
             <TagStatusMenu total={videoTotal} status={workStatus} counts={statusCounts} onChange={changeWorkStatus} />
@@ -1092,7 +1135,11 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
 
         {capabilities.posts && <>
           {postLoading && !visiblePosts.length && <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} className="mb-6" />}
-          {postErr && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadPosts")} sub={postErr} action={tr("common.retry")} onAction={() => void load("post", 1, true)} />}
+          {postErr && !visiblePosts.length && (
+            <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadPosts")} sub={postErr} action={tr("common.retry")} onAction={() => void load("post", 1, true)}>
+              <ErrorRecoveryActions variant="surface" error={postErr} onRetry={() => void load("post", 1, true)} className="mt-3" />
+            </Empty>
+          )}
           {visiblePosts.length > 0 && <section className="mb-6">
             <div className="mb-3 flex items-baseline gap-2">
               <h2 className="text-[15px] font-bold text-on">{tr("common.posts")}</h2>

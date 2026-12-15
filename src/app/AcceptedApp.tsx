@@ -107,7 +107,11 @@ function LazyOledBurnInGuard() {
 function NativeVerifyTitleSync() {
   const locale = useLocale();
   useEffect(() => {
-    syncNativeVerifyTitle(tr("source.browserVerifyTitle"));
+    syncNativeVerifyTitle(tr("source.browserVerifyTitle"), {
+      saveLabel: tr("source.browserCaptureSave"),
+      reloadLabel: tr("common.refresh"),
+      cancelLabel: tr("common.cancel"),
+    });
   }, [locale]);
   return null;
 }
@@ -188,17 +192,24 @@ function PreSourceShell({
       <div className={isMobile ? "absolute inset-0" : "relative flex-1 min-h-0 overflow-hidden bg-bg"}>
         {!readyForApp && (
           <div
-            className={`absolute inset-0 ${settingsOpen ? "ios-layer-hidden" : ""}`}
+            className={`hg-onboarding-shell absolute inset-0 flex flex-col bg-bg ${isMobile ? "is-mobile" : ""} ${settingsOpen ? "ios-layer-hidden" : ""}`}
             aria-hidden={settingsOpen || undefined}
             inert={settingsOpen || undefined}
           >
-            <Suspense fallback={null}>
-              <SourceOnboarding
-                state={sourceState}
-                onChanged={refreshSourceState}
-                onOpenSettings={() => setSettingsOpen(true)}
-              />
-            </Suspense>
+            <div className="relative flex-1 min-h-0">
+              <Suspense fallback={null}>
+                <SourceOnboarding
+                  state={sourceState}
+                  onChanged={refreshSourceState}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              </Suspense>
+            </div>
+            {!(settingsOpen || updateDialogOpen || hasPendingImport) && (
+              <Suspense fallback={null}>
+                <QuickLanguageBar surface="launch" docked />
+              </Suspense>
+            )}
           </div>
         )}
         {settingsOpen && (
@@ -207,11 +218,6 @@ function PreSourceShell({
               <Settings wide={wide} onBack={closePreSourceSettings} />
             </Suspense>
           </div>
-        )}
-        {!(settingsOpen || updateDialogOpen || hasPendingImport) && (
-          <Suspense fallback={null}>
-            <QuickLanguageBar surface="launch" />
-          </Suspense>
         )}
         <ToastHost />
       </div>
