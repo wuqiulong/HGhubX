@@ -151,8 +151,6 @@ type Persist = GuestData & {
   searchHist: string[];
   /** 上下划切集：多集视频上下滑就换集，而不是换下一部 */
   swipeEp: boolean;
-  /** 全局播放倍速，所有视频共用并持久化到本机 */
-  playbackRate: number;
   /** 优先高清：有 HEVC 就用 HEVC，播不了自动回退标准 */
   preferHevc: boolean;
   /** App-level volume leveling: compress peaks and use slow AGC to level sources. */
@@ -185,7 +183,7 @@ type Persist = GuestData & {
 const LS = STORAGE_KEYS.app;
 const DEFAULTS: Persist = {
   likes: [], favs: [], history: [], follows: [],
-  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, playbackRate: 1, preferHevc: true,
+  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
   balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: false, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
   skipIntroSecs: 0, skipOutroSecs: 0, hlsAdFilter: false, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
@@ -194,29 +192,6 @@ const DEFAULTS: Persist = {
 function clampSkipSecs(raw: unknown): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.min(600, Math.round(n)) : 0;
-}
-
-export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75, 4] as const;
-export const MAX_PLAYBACK_RATE = 10;
-
-/** 选择器中展示的全部档位：0.5–4x 用预设，往上每 0.5 递增到 10x。 */
-export const PLAYBACK_RATE_OPTIONS: readonly number[] = [
-  ...PLAYBACK_RATES,
-  ...Array.from(
-    { length: (MAX_PLAYBACK_RATE - PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) * 2 },
-    (_, i) => PLAYBACK_RATES[PLAYBACK_RATES.length - 1] + (i + 1) / 2,
-  ),
-];
-
-/** Rates go up to 10x in 0.5 steps; downspeed keeps the fine-grained presets. */
-export function normalizePlaybackRate(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return 1;
-  const rate = Math.round(Math.min(MAX_PLAYBACK_RATE, Math.max(PLAYBACK_RATES[0], n)) * 100) / 100;
-  if (rate <= PLAYBACK_RATES[PLAYBACK_RATES.length - 1]) {
-    return PLAYBACK_RATES.some((value) => Math.abs(value - rate) < 0.001) ? rate : 1;
-  }
-  return Math.round(Math.min(MAX_PLAYBACK_RATE, Math.max(PLAYBACK_RATES[PLAYBACK_RATES.length - 1], rate)) * 2) / 2;
 }
 
 function normalizeIdleControlsTransparency(raw: unknown): number {
@@ -326,7 +301,6 @@ function loadPersistWithMeta(): LoadedPersist {
     const startupTab: Tab = (["home", "search", "category", "profile"] as Tab[]).includes(p.startupTab) ? p.startupTab : "home";
     const ambientGlow = p.ambientGlow === true;
     const balanceVolume = p.balanceVolume === true;
-    const playbackRate = normalizePlaybackRate(p.playbackRate);
     const enhanceMode = normalizeEnhanceMode(p.enhanceMode) ?? "off";
     const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
     const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
@@ -355,7 +329,6 @@ function loadPersistWithMeta(): LoadedPersist {
       muteOnStartup,
       muted: muteOnStartup || p.muted === true,
       balanceVolume,
-      playbackRate,
       fsIdleSecs,
       idleControlsTransparency,
       startupTab,
@@ -491,8 +464,6 @@ type Store = {
   muted: boolean; setMuted: (v: boolean | ((p: boolean) => boolean)) => void;
   muteOnStartup: boolean; setMuteOnStartup: (on: boolean) => void;
   swipeEp: boolean; setSwipeEp: (on: boolean) => void;
-  /** 全局播放倍速，所有视频共用并持久化到本机 */
-  playbackRate: number; setPlaybackRate: (rate: number) => void;
   preferHevc: boolean; setPreferHevc: (on: boolean) => void;
   balanceVolume: boolean; setBalanceVolume: (on: boolean) => void;
   fsIdleSecs: number; setFsIdleSecs: (s: number) => void;
@@ -629,7 +600,6 @@ export type PreferencesState = Pick<
   | "dynamicColorSpec" | "setDynamicColorSpec"
   | "muteOnStartup" | "setMuteOnStartup"
   | "swipeEp" | "setSwipeEp"
-  | "playbackRate" | "setPlaybackRate"
   | "preferHevc" | "setPreferHevc"
   | "balanceVolume" | "setBalanceVolume"
   | "fsIdleSecs" | "setFsIdleSecs"
@@ -1494,9 +1464,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSwipeEp = useCallback((on: boolean) => {
     setP((s) => ({ ...s, swipeEp: on }));
   }, []);
-  const setPlaybackRate = useCallback((rate: number) => {
-    setP((s) => ({ ...s, playbackRate: normalizePlaybackRate(rate) }));
-  }, []);
   const setPreferHevc = useCallback((on: boolean) => {
     setP((s) => ({ ...s, preferHevc: on }));
   }, []);
@@ -1618,7 +1585,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDynamicColorSpec,
     muteOnStartup: p.muteOnStartup, setMuteOnStartup,
     swipeEp: p.swipeEp, setSwipeEp,
-    playbackRate: p.playbackRate, setPlaybackRate,
     preferHevc: p.preferHevc, setPreferHevc,
     balanceVolume: p.balanceVolume, setBalanceVolume,
     fsIdleSecs: p.fsIdleSecs, setFsIdleSecs,
@@ -1650,7 +1616,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dynamicColorState.spec, setDynamicColorSpec,
     p.muteOnStartup, setMuteOnStartup,
     p.swipeEp, setSwipeEp,
-    p.playbackRate, setPlaybackRate,
     p.preferHevc, setPreferHevc,
     p.balanceVolume, setBalanceVolume,
     p.fsIdleSecs, setFsIdleSecs,

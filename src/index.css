@@ -503,7 +503,6 @@ html.theme-light .win-search-launch { box-shadow: var(--control-shadow); }
   background: rgb(34 36 42 / .97); border: 1px solid rgb(255 255 255 / .16);
   box-shadow: 0 12px 42px rgba(0,0,0,.5);
   display: flex; flex-direction: column; gap: 2px; animation: kf-scale-in .16s cubic-bezier(.22,1,.36,1) both;
-  max-height: min(420px, 70vh); overflow-y: auto; overscroll-behavior: contain;
 }
 .player-menu-title { font-size: 12px; color: #c1c1c9; padding: 6px 10px 6px; }
 .player-speed-menu button {

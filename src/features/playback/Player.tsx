@@ -12,11 +12,11 @@ import { useMediaSession, getActivePlaybackControlsSnapshot } from "./mediaSessi
 import { useInlinePlayerFullscreen } from "./useInlinePlayerFullscreen";
 import { useVideoFit } from "./videoFit";
 import { VideoFitButton } from "./VideoFitButton";
-import { stepPlaybackRate, PLAYBACK_RATE_OPTIONS } from "./playbackRates";
+import { nextQuickRate, stepPlaybackRate } from "./playbackRates";
 import { isManualPipSupported, toggleUniversalPip } from "./pip";
 import { exitDesktopMiniPip, isDesktopMiniPipActive } from "../../shared/model/desktopMiniPip";
 import "../../styles/post-player.css";
-import { ICheck, ICompress, IExpand, ILockF, IPauseF, IPip, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
+import { ICompress, IExpand, ILockF, IPauseF, IPip, IPlayF, IVol, IVolMute } from "../../shared/ui/icons";
 import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { tr } from "../../shared/i18n";
 
@@ -157,8 +157,6 @@ export default function Player({
   const [rate, setRate] = useState(1);
   const [errMsg, setErrMsg] = useState<string>("");
   const [controlsLocked, setControlsLocked] = useState(false);
-  const [speedOpen, setSpeedOpen] = useState(false);
-  const speedMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!playing || waiting || errMsg || !active || controlsLocked) setControlsHidden(false);
   }, [playing, waiting, errMsg, active, controlsLocked]);
@@ -213,10 +211,10 @@ export default function Player({
     surfaceRef.current.retry();
   };
 
-  const pickRate = (next: number) => {
+  const cycleRate = () => {
+    const next = nextQuickRate(rate);
     surfaceRef.current?.rate(next);
     setRate(next);
-    setSpeedOpen(false);
   };
 
   useEffect(() => {
@@ -230,22 +228,6 @@ export default function Player({
     window.addEventListener("hg:mini-pip-toggle-mute", onMiniMute);
     return () => window.removeEventListener("hg:mini-pip-toggle-mute", onMiniMute);
   }, [active, onToggleMute]);
-
-  useEffect(() => {
-    if (!speedOpen) return;
-    const outside = (e: PointerEvent) => {
-      if (!(e.target as HTMLElement | null)?.closest(".post-player-speed-slot")) setSpeedOpen(false);
-    };
-    const onEscape = (e: KeyboardEvent) => { if (e.key === "Escape") setSpeedOpen(false); };
-    const frame = requestAnimationFrame(() => speedMenuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]')?.focus());
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("keydown", onEscape, true);
-    return () => {
-      cancelAnimationFrame(frame);
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("keydown", onEscape, true);
-    };
-  }, [speedOpen]);
 
   const shortcutState = useRef({ rate, duration, onToggleMute, toggleFull: handleToggleFull, togglePip: handleTogglePip, pipSupported });
   shortcutState.current = { rate, duration, onToggleMute, toggleFull: handleToggleFull, togglePip: handleTogglePip, pipSupported };
@@ -429,27 +411,7 @@ export default function Player({
                 <Button onClick={() => setControlsLocked(true)} aria-label={tr("player.lockPlaybackControls")} title={tr("player.lockPlaybackControls")} aria-pressed={false} className="pressable">
                   <ILockF size={16} />
                 </Button>
-                <div className="post-player-speed-slot">
-                  <Button onClick={() => setSpeedOpen(v => !v)} aria-label={tr("player.playbackSpeedX", rate)} aria-haspopup="menu" aria-expanded={speedOpen} className="text-[12px] font-bold text-white/85 pressable tabular-nums">{rate}x</Button>
-                  {speedOpen && (
-                    <div ref={speedMenuRef} className="player-speed-menu post-player-speed-menu" role="menu" aria-label={tr("player.playbackSpeed")} onKeyDown={event => {
-                      const entries = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
-                      const index = entries.indexOf(document.activeElement as HTMLButtonElement);
-                      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-                      event.preventDefault(); event.stopPropagation();
-                      const next = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1
-                        : (index + (event.key === "ArrowDown" ? 1 : -1) + entries.length) % entries.length;
-                      entries[next]?.focus();
-                    }}>
-                      <span className="player-menu-title">{tr("player.playbackSpeed")}</span>
-                      {PLAYBACK_RATE_OPTIONS.map(value => (
-                        <Button key={value} role="menuitemradio" aria-checked={rate === value} onClick={() => pickRate(value)}>
-                          <span>{value === 1 ? tr("player.normal") : `${value}x`}</span>{rate === value && <ICheck size={14} />}
-                        </Button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <Button onClick={cycleRate} aria-label={tr("player.playbackSpeedX", rate)} className="text-[12px] font-bold text-white/85 pressable tabular-nums">{rate}x</Button>
                 <VideoFitButton inline fit={videoFit} onChange={setVideoFit} />
                 {pipSupported && (
                   <Button onClick={handleTogglePip} aria-label={tr("player.pip")} title={tr("player.pip")} className="pressable">
