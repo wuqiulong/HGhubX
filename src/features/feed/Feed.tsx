@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { SetStateAction } from "react";
 import { cover, isMobile } from "../../shared/api/api";
 import { useAccount, useNavigationActions, usePlaybackAudio, usePlaybackChrome, usePreferences, useSourceState, useStickyToast, useToast } from "../../shared/model/store";
 import { Img, registerRotatedToastHost } from "../../shared/ui/ui";
@@ -56,7 +57,7 @@ export default function Feed({
   const sourceOrganization = useSourceOrganization();
   const { push } = useNavigationActions();
   const prefs = usePreferences();
-  const { swipeEp, setSwipeEp, preferHevc, setPreferHevc, ambientGlow } = prefs;
+  const { swipeEp, setSwipeEp, preferHevc, setPreferHevc, ambientGlow, playbackRate, setPlaybackRate } = prefs;
   const toast = useToast();
   const isDesktop = !isMobile;
   const holdGuide = useMobileHoldGuide();
@@ -108,7 +109,11 @@ export default function Feed({
   const [endedKey, setEndedKey] = useState("");
   const [paused, setPaused] = useState(false);
   const [controlsLocked, setControlsLocked] = useState(false);
-  const [rate, setRate] = useState(1);
+  const rate = playbackRate;
+  const setRate = useCallback((value: SetStateAction<number>) => {
+    const next = typeof value === "function" ? (value as (prev: number) => number)(rate) : value;
+    setPlaybackRate(next);
+  }, [rate, setPlaybackRate]);
   const [waiting, setWaiting] = useState(false);
   const [err, setErr] = useState("");
   const [panel, setPanel] = useState<FeedPanel>(null);

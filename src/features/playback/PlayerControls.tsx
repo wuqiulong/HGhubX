@@ -6,7 +6,7 @@ import { ICheck, ICompress, IDanmaku, IExpand, IGlobe, ILockF, INext, IPauseF, I
 import type { PlaybackClock } from "./playbackClock";
 import { VideoFitButton } from "./VideoFitButton";
 import type { VideoFit } from "./videoFit";
-import { PLAYBACK_RATES } from "./playbackRates";
+import { PLAYBACK_RATE_OPTIONS } from "./playbackRates";
 import { registerOverlayBack } from "../../shared/lib/back";
 import { tr } from "../../shared/i18n";
 import { triggerHaptic } from "../../shared/lib/haptics";
@@ -442,7 +442,7 @@ export default function PlayerControls({
               }
             }}>
               <span className="player-menu-title">{tr("player.playbackSpeed")}</span>
-              {PLAYBACK_RATES.map((v) => (
+              {PLAYBACK_RATE_OPTIONS.map((v) => (
                 <Button key={v} role="menuitemradio" aria-checked={rate === v} onClick={() => {
                   onRate(v); setOpenMenu(null);
                   boxRef.current?.querySelector<HTMLButtonElement>('.player-speed')?.focus();

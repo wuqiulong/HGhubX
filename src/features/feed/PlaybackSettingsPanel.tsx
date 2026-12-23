@@ -11,7 +11,7 @@ import { VIDEO_FITS, videoFitLabel, type VideoFit } from "../playback/videoFit";
 import type { ResolvedQualityOption } from "../playback/qualityPolicy";
 import { LanHandoffIcon } from "../settings/lan/lanIcons";
 
-const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
+const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3,4,5,6,7,8] as const;
 
 type QuickTile = {
   id: string;
