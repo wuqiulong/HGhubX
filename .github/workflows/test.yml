@@ -1,4 +1,4 @@
-name: Release
+name: test
 run-name: "Release · ${{ inputs.tag != '' && inputs.tag || github.ref_name }}${{ inputs.platforms != '' && inputs.platforms != 'all' && format(' ({0})', inputs.platforms) || '' }}"
 
 # 标准版打包与发布（CD）：推送 v* tag 或手动触发时先跑轻量前置门禁，再按平台编译并发布标准版 GitHub Release。
@@ -11,7 +11,7 @@ on:
       platforms:
         description: "打包范围：all 标准版全平台，或指定单一平台"
         type: choice
-        default: all
+        default: android-arm64
         options: [all, android-arm64, android, harmonyos, linux, windows, macos, ios]
       quick:
         description: "快速编译：thin LTO + 4 个 codegen 单元，快一倍（勾选时不发布 Release）"
