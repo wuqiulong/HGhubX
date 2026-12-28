@@ -30,6 +30,7 @@ import { DanmakuQuickPanel } from "../danmaku/DanmakuQuickPanel";
 import type { DanmakuController } from "../danmaku/useDanmakuSession";
 import type { FeedMeta } from "./useFeedActions";
 import type { FeedPanel } from "./useFeedViewport";
+import { TrackMenu } from "../playback/TrackMenu";
 import { PlaybackSettingsPanel } from "./PlaybackSettingsPanel";
 import { PanelSwipeArea } from "./PanelSwipeArea";
 import { DuoSeatedDeck, type SeatedTab } from "./DuoSeatedDeck";
@@ -81,7 +82,7 @@ type Props = {
   paused: boolean;
   duration: number;
   rate: number;
-  setRate: Dispatch<SetStateAction<number>>;
+  setRate: (rate: number) => void;
   effRate: number;
   gestureCue: MobileGestureCue | null;
   lockedRate: number;
@@ -381,6 +382,7 @@ export function FeedPlayerShellChrome({
             setPreferHevc(next);
             toast(next ? tr("feed.switchedToHdHevc") : tr("feed.switchedBackToStandardQuality"), "ok", "playback-hint");
           } : undefined}
+          tracks={<TrackMenu key={playKey} video={videoRef} />}
           onReplay={() => {
             videoRef.current?.seek(0, "desktop_replay");
             playbackClock.publish(0);
@@ -395,7 +397,7 @@ export function FeedPlayerShellChrome({
           onToggle={() => videoRef.current?.toggle()}
           onSeek={(t, source) => { videoRef.current?.seek(t, source); playbackClock.publish(t); }}
           onSeekInteraction={(phase, input, target, pointerTarget) => videoRef.current?.trace(`seek.input.${phase}`, { input, target, pointer_target: pointerTarget })}
-          onRate={(r) => { setRate(r); videoRef.current?.rate(r); }}
+          onRate={(r) => { onUnlockSpeed(); setRate(r); videoRef.current?.rate(r); }}
           onMute={() => setMuted((m) => !m)}
           onVolume={(v) => setVolume(v)}
           onLock={lockControls}
@@ -694,7 +696,7 @@ export function FeedPlayerShellChrome({
           )}
 
           <Sheet open={active && panel === "more"} label={tr("feed.playbackSettings")} z={`playback-settings-overlay feed-panel-overlay${useSideDrawer ? " is-landscape-drawer" : ""}`} onClose={() => setPanel(null)}>
-            <PlaybackSettingsPanel
+            <PlaybackSettingsPanel tracks={<TrackMenu key={playKey} video={videoRef} row />}
               rate={effRate} onRate={(value) => { onUnlockSpeed(); setRate(value); videoRef.current?.rate(value); }}
               preferHevc={preferHevc} onPreferHevc={setPreferHevc}
               qualityOptions={qualityOptions} activeQualityId={activeQuality?.id ?? null} onSelectQuality={onSelectQuality}
