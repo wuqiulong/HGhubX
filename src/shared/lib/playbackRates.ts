@@ -1,6 +1,6 @@
-export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5] as const;
+export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5, 3.75, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10] as const;
 
-export const QUICK_CYCLE_RATES = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5] as const;
+export const QUICK_CYCLE_RATES = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8] as const;
 
 export const DEFAULT_PLAYBACK_RATE = 1;
 
@@ -26,7 +26,7 @@ export function stepPlaybackRate(current: number, dir: -1 | 1): number {
   return PLAYBACK_RATES[0];
 }
 
-/** Advance a quick-tap speed button through 1× → 5× and wrap back to 1×. */
+/** Advance a quick-tap speed button through 1× → 8× and wrap back to 1×. */
 export function nextQuickRate(current: number): number {
   return QUICK_CYCLE_RATES.find((rate) => rate > current) ?? QUICK_CYCLE_RATES[0];
 }
