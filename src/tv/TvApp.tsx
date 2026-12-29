@@ -4,6 +4,7 @@ import { formatUserError } from "../shared/api/errorFormat";
 import { N_, tr, trDynamic, useLocale } from "../shared/i18n";
 import type { LanHandoffPayload, SourceCookiesUpdatedEvent } from "../shared/lan/types";
 import { exitApp } from "../shared/lib/appLifecycle";
+import { notifyTvPinAppExit } from "./pinLock";
 import { runBack } from "../shared/lib/back";
 import QuickLanguageBar from "../shared/ui/QuickLanguageBar";
 import { IHome, IGrid, ISearch, IStar, ISettings, ILayers, IChevronDown, Logo } from "../shared/ui/icons";
@@ -42,6 +43,7 @@ import {
 import TvErrorBoundary from "./TvErrorBoundary";
 import { usePendingDeepLink } from "../shared/lib/deepLink";
 import { notifySourceChanged } from "../shared/lib/sourceEvents";
+import { probeNativeCapabilities } from "../features/playback/native/engine";
 import {
   buildDemoOfflinePackageJson,
   DEMO_OFFLINE_SOURCE_ID,
@@ -195,6 +197,7 @@ function PlayerRoute({
 
 export default function TvApp(){
   useLocale();
+  useEffect(() => { void probeNativeCapabilities(); }, []);
   const tv=useTvSource(),actions=useTvActions(),prefs=useContentPreferences(),playback=usePlaybackPreferences(),hasUpdate=useTvHasUpdate();
   const sourceOrganization=useSourceOrganization();
   const [tab,setTab]=useState<Tab>("home"),[visited,setVisited]=useState<Tab[]>(["home"]),[stack,setStack]=useState<Route[]>([]);
@@ -337,6 +340,7 @@ export default function TvApp(){
     rememberFocus(pageRef.current);
     if(navRef.current.stackLen){setStack(s=>s.slice(0,-1));return;}
     if(navRef.current.tab!==navRef.current.defaultTab){setTab(navRef.current.defaultTab);return;}
+    notifyTvPinAppExit();
     void exitApp().catch(() => {});
   },[]);
   useEffect(()=>{
