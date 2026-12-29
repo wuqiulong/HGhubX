@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState, type MutableRefObject } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useImperativeHandle, useRef, forwardRef, useState, type MutableRefObject } from "react";
 import { withNativeEngine } from "./native/EngineBoundary";
 import { createPortal } from "react-dom";
 import type Hls from "hls.js";
@@ -11,6 +11,7 @@ import { getBufferedAheadSeconds, registerActivePlaybackVideo } from "./nextEpis
 import { flvErrorMessage, hlsErrorMessage, mediaErrorMessage } from "./mediaErrors";
 import type { FlvPlayerHandle } from "./flvPlayer";
 import { mediaHost, mediaResource, observeHls, playbackLogEnabled, registerHlsVersion, usePlayerDiagnostics } from "../../shared/diagnostics/playbackDiagnostics";
+import { watchForegroundFrame } from "./foregroundFrame";
 import { usePlaybackActivity } from "./usePlaybackActivity";
 import { beginIosAudioPlaybackPrep, isIosAudioSessionPlaybackReady, syncIosWebAudioSession } from "./mediaSession";
 import { isNativePipActive } from "./nativePip";
@@ -34,6 +35,7 @@ import type {
 import { disposeBalanceVolume, setBalanceVolume } from "./balanceVolume";
 import type { HlsQualityLevel } from "./qualityPolicy";
 import {
+  consumeExpiredSleepTimer,
   consumeSleepTimerEpisodeEnd,
   getSleepTimerSnapshot,
   SLEEP_TIMER_FIRED_EVENT,
@@ -572,10 +574,14 @@ function mapHlsLevels(hls: Hls): HlsQualityLevel[] {
 }
 
 import { readWebTracks, selectWebTrack, type TrackList, type TrackKind } from "./native/tracks";
+import { decoderMode, type DecoderMode, type PlaybackStats } from "./native/engine";
+import { PlaybackStatsOverlay } from "./native/PlaybackStatsOverlay";
 
 export type VideoHandle = {
   tracks?: () => Promise<TrackList>;
   selectTrack?: (kind: TrackKind, id: number) => Promise<void>;
+  stats?: () => Promise<PlaybackStats | null>;
+  setDecoderMode?: (mode: DecoderMode) => Promise<void>;
   el: () => HTMLVideoElement | null;
   play: (source?: string, automatic?: boolean) => void;
   retry: () => void;
@@ -831,6 +837,7 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
   activityRef.current = activity;
   useEffect(() => {
     const onSleepFired = () => {
+      nearEndFiredRef.current = true;
       setOutroCountdown(null);
       activityRef.current.pause("sleep_timer");
       flvRef.current?.pauseStream();
@@ -1101,7 +1108,9 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
       if (hadPending) cancelPendingMutedPrep(true);
       armMuteGuard();
       v.muted = true;
-      if (isSlideActive) syncIosWebAudioSession(true);
+      // Keep WebKit AudioSessionIOS in "playback" while foreground video is playing
+      // so toggling mute never pauses <video> in GPUProcess; only park cold-start muted playback.
+      if (isSlideActive && !livePlaying) syncIosWebAudioSession(true);
       return;
     }
     if (!livePlaying) {
@@ -1279,6 +1288,19 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
   armStallWatchdogRef.current = armStallWatchdog;
 
   useEffect(() => {
+    const video = videoRef.current;
+    if (platform !== "windows" || !video || !active || suspended || !src || preferFlv) return;
+    return watchForegroundFrame(video, () =>
+      videoRef.current === video && attachedSource.current === src && latestSource.current === src
+      && !suspendedRef.current && activityRef.current.isPlayWanted() && !isAnyPipActive(video),
+    time => {
+      selfNudgeUntilRef.current = Date.now() + 800;
+      try { video.currentTime = time; } catch { return; }
+      traceRef.current("playback.stall_nudge", { kind: "foreground_frame", time: Number(time.toFixed(2)) });
+    });
+  }, [active, suspended, src, preferFlv]);
+
+  useEffect(() => {
     if (prevHiddenRef.current && !activity.hidden) {
       resumedFromHiddenRef.current = true;
     } else if (activity.hidden) {
@@ -1343,6 +1365,31 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
     reportedSizeRef.current = { key: "", w: 0, h: 0 };
     reportSize(videoRef.current);
   }, [measurementKey, src, active]);
+
+  const readWebStats = useCallback(async (): Promise<PlaybackStats | null> => {
+    const v = videoRef.current;
+    if (!v) return null;
+    const quality = v.getVideoPlaybackQuality?.();
+    const protocol = flvRef.current ? "flv" : hlsRef.current ? "hls" : "direct";
+    const hlsLevelObj = hlsRef.current && hlsRef.current.currentLevel >= 0
+      ? hlsRef.current.levels?.[hlsRef.current.currentLevel]
+      : undefined;
+    return {
+      engine: "web",
+      decoderMode: decoderMode(),
+      hardware: null,
+      decoder: "WebView",
+      videoCodec: hlsLevelObj?.videoCodec ?? "",
+      audioCodec: hlsLevelObj?.audioCodec ?? "",
+      width: v.videoWidth || 0,
+      height: v.videoHeight || 0,
+      fps: 0,
+      droppedFrames: quality?.droppedVideoFrames ?? 0,
+      bufferedSecs: Math.round(getBufferedAheadSeconds(v) * 10) / 10,
+      colorSpace: "",
+      protocol,
+    };
+  }, []);
 
   useImperativeHandle(ref, () => ({
     el: () => videoRef.current,
@@ -1433,9 +1480,10 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
     },
     tracks: () => readWebTracks(videoRef.current),
     selectTrack: (kind, id) => selectWebTrack(videoRef.current, kind, id),
+    stats: readWebStats,
     isActive: () => activity.isActive(),
     isPlayWanted: () => activity.isPlayWanted(),
-  }), [clearPauseStopTimers, syncGapController, syncStreamController]);
+  }), [clearPauseStopTimers, readWebStats, syncGapController, syncStreamController]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1969,7 +2017,10 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
   };
 
   const handlePlaybackEnded = () => {
-    if (consumeSleepTimerEpisodeEnd()) {
+    // A timeupdate near the end and the native ended event can both arrive before a feed scroll commits.
+    if (nearEndFiredRef.current || suspendedRef.current || attachedSource.current !== latestSource.current) return;
+    nearEndFiredRef.current = true;
+    if (consumeExpiredSleepTimer() || consumeSleepTimerEpisodeEnd()) {
       const v = videoRef.current;
       if (v && !v.paused) {
         try { v.pause(); } catch { /* ignore */ }
@@ -1986,7 +2037,7 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
     const v = videoRef.current;
     setOutroCountdown(null);
     if (!v || v.paused || !activity.isActive() || nearEndFiredRef.current) return;
-    nearEndFiredRef.current = true;
+    if (skipPrefsRef.current.mode !== "both" || !skipPrefsRef.current.outro) return;
     trace("skip.outro", { time: v.currentTime, duration: v.duration, outro: skipPrefsRef.current.outro, immediate });
     if (getSleepTimerSnapshot().mode !== "episode") {
       onToastRef.current?.(tr("player.skippedOutroPlayingNextEpisode"), "info", "playback-skip");
@@ -1996,7 +2047,7 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
 
   useEffect(() => {
     if (outroCountdown === null) return;
-    if (!active) { setOutroCountdown(null); return; }
+    if (!active || skipTiming !== "both" || !skipOutroSecs) { setOutroCountdown(null); return; }
     if (outroCountdown <= 0) {
       finishOutroSkip(false);
       return;
@@ -2005,7 +2056,7 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
       setOutroCountdown((prev) => (prev === null ? null : prev - 1));
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [outroCountdown, active]);
+  }, [outroCountdown, active, skipTiming, skipOutroSecs]);
 
   const reportDuration = (v: HTMLVideoElement | null, emitZero = false) => {
     if (!v || v !== videoRef.current || attachedSource.current !== latestSource.current) return;
@@ -2065,8 +2116,14 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
         onTimeUpdate={(e) => {
           if (suspendedRef.current || attachedSource.current !== latestSource.current) return;
           const v = e.target as HTMLVideoElement;
-          reportSize(v);
-          reportDuration(v);
+          const sz = reportedSizeRef.current;
+          if (sz.w === 0 || sz.key !== measurementRef.current.key || v.videoWidth !== sz.w || v.videoHeight !== sz.h) {
+            reportSize(v);
+          }
+          const curDur = reportedDurationRef.current;
+          if (curDur === 0 || (Number.isFinite(v.duration) && v.duration > 0 && Math.abs(v.duration - curDur) >= 0.25)) {
+            reportDuration(v);
+          }
           syncGapController(undefined, v);
           if (
             (stallTimerRef.current !== undefined || stallStepRef.current > 0)
@@ -2113,8 +2170,7 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
             return;
           }
           // iOS 有时不触发 ended：靠近片尾自己补一次，保证自动连播（暂停态拖动不触发切集；排除滞后或亚秒级伪时长防首帧连跳）
-          if (!v.paused && activity.isActive() && Number.isFinite(d) && d > 1 && v.currentTime > d - 0.3 && v.currentTime <= d + 0.5 && !nearEndFiredRef.current) {
-            nearEndFiredRef.current = true;
+          if (!v.paused && !v.seeking && activity.isActive() && Number.isFinite(d) && d > 1 && v.currentTime > d - 0.3 && v.currentTime <= d + 0.5 && !nearEndFiredRef.current) {
             handlePlaybackEnded();
           }
         }}
@@ -2133,6 +2189,7 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
         }}
         onPlay={(e) => {
           const v = e.target as HTMLVideoElement;
+          if (!v.ended) nearEndFiredRef.current = false;
           resumeLoadFromPause();
           if (activity.isActive() && activity.isPlayWanted()) flvRef.current?.resumeStream();
           syncStreamController(undefined, "normal");
@@ -2233,12 +2290,20 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
           clearStallWatchdog(true);
           syncGapController(undefined, e.target as HTMLVideoElement);
           schedulePauseStop();
+          // A completed item must stay stopped after a hide/show cycle. A new
+          // source or explicit Play re-arms playback independently.
+          if (e.currentTarget.ended && attachedSource.current === latestSource.current) {
+            activity.setPlayWanted(false);
+          }
           if (activity.isActive()) handlePlaybackEnded();
         }}
         onError={handleVideoError}
       />
       {danmaku && !suspended && (
         <DanmakuCanvas videoRef={videoRef} active={active} {...danmaku} />
+      )}
+      {!suspended && (
+        <PlaybackStatsOverlay active={active} readStats={readWebStats} />
       )}
       {outroPortalHost && outroCountdown !== null && outroCountdown > 0 && createPortal(
         <div
@@ -2275,4 +2340,4 @@ const VideoSurface = forwardRef<VideoHandle, VideoSurfaceProps>(function VideoSu
   );
 });
 
-export default withNativeEngine(VideoSurface);
+export default memo(withNativeEngine(VideoSurface));
