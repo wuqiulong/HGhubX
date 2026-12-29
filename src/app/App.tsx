@@ -30,7 +30,6 @@ import { ActiveSourcePill } from "../shared/ui/ActiveSourcePill";
 import { api, APP_VERSION, isMobile, platform, selfTest, type SourceCookiesUpdatedEvent } from "../shared/api/api";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { exportSourceOrganizationMap } from "../shared/lan/merge";
 import {
   LAN_EVENTS,
   type LanHandoffEvent,
@@ -41,15 +40,12 @@ import {
 import { useContentPreferences } from "../shared/model/contentPreferences";
 import { autoLineEnabled } from "../shared/network/autoLine";
 import { readLanBgSync, writeLanBgSync } from "../shared/storage/storage";
-import {
-  applyStandardLanSyncPayload,
-  isLanInterconnectForegroundActive,
-  notifyLanSourceChanged,
-  standardDeviceKind,
-} from "../features/settings/lanBridge";
+import { isLanInterconnectForegroundActive } from "../features/settings/lanForeground";
+import { notifySourceChanged } from "../shared/lib/sourceEvents";
 import { runBack, subscribeNativeBack, syncOhosBackIntercept, useHasBackConsumer } from "../shared/lib/back";
 import { retainDarkSystemBarSurface } from "../shared/lib/systemTheme";
 import { findPreviousStackLayer, useEdgeSwipeBack, wasRecentEdgeSwipeBack } from "../shared/ui/hooks/useEdgeSwipeBack";
+import { useDelayedUnmount } from "../shared/ui/hooks/useDelayedUnmount";
 import { useLongPress } from "../shared/ui/hooks/useLongPress";
 import { exitApp } from "../shared/lib/appLifecycle";
 import { exitDocumentFullscreen, getFullscreenElement } from "../shared/lib/fullscreen";
@@ -60,7 +56,6 @@ import { Empty, ToastHost } from "../shared/ui/ui";
 import ErrorBoundary from "../shared/ui/ErrorBoundary";
 import { tracePlayback } from "../shared/diagnostics/playbackDiagnostics";
 import { IGrid, IGridF, IHome, IHomeF, ISearch, ISearchF, IUser, IUserF } from "../shared/ui/icons";
-import { useAndroidMd3Enabled } from "../shared/lib/dynamicColor";
 import { isNativePipActive, subscribeNativePip } from "../features/playback/nativePip";
 import { isVideoInWebPip, subscribeWebPip } from "../features/playback/webPip";
 import AppUpdateDot from "../shared/ui/AppUpdateDot";
@@ -241,7 +236,7 @@ type TabSwipeBridge = {
 const TAB_SWIPE_SETTLE_MS = 240;
 const TAB_SWIPE_SETTLE_TRANSITION = `transform ${TAB_SWIPE_SETTLE_MS}ms cubic-bezier(.22, 1, .36, 1)`;
 const TAB_TRANSITION_MS = 210;
-const TAB_WARM_STANDBY_MS = 45_000;
+const TAB_WARM_STANDBY_MS = 5_000;
 const EMPTY_WARM_TABS: ReadonlySet<Tab> = new Set();
 const DARK_SYSTEM_BAR_TAB_DEBOUNCE_MS = 260;
 
@@ -254,11 +249,10 @@ function sameTabList(a: readonly Tab[], b: readonly Tab[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
-const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRail = false, onOpenSourceSwitcher }: {
+const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", onOpenSourceSwitcher }: {
   swipe: TabSwipeBridge;
   homeIdle?: HomeNavIdle | null;
   duoEdge?: DuoBarEdge;
-  navRail?: boolean;
   onOpenSourceSwitcher?: () => void;
 }) {
   const updateDescription = useId();
@@ -369,8 +363,7 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
   }, []);
 
   const overVideo = tab === "home";
-  const md3 = useAndroidMd3Enabled();
-  const shrinkEligible = !md3 && !duoVertical && !navRail && !overVideo;
+  const shrinkEligible = !duoVertical && !overVideo;
   const [shrunk, setShrunk] = useState(false);
   const effectiveShrunk = shrinkEligible && shrunk;
   const splitSearchTab = shrinkEligible && tab !== "search"
@@ -515,7 +508,7 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
   };
 
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (duoVertical || navRail || effectiveShrunk) return;
+    if (duoVertical || effectiveShrunk) return;
     suppressClickRef.current = false;
     window.clearTimeout(suppressTimerRef.current);
     if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
@@ -658,7 +651,7 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
   };
 
   const previewIndex = dragState.active ? dragState.previewIndex : activeIndex;
-  const iconSize = md3 ? 24 : 22;
+  const iconSize = 22;
   const [keyboardFocus, setKeyboardFocus] = useState(false);
   const idlePhase = homeIdle && (keyboardFocus || dragState.active ? "visible" : homeIdle.phase);
   const hidden = idlePhase === "hidden";
@@ -666,7 +659,6 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
   const swipeMoving = swipe.visual.phase !== "idle";
 
   return <nav className="hg-tabbar ios-mobile-nav" aria-label={tr("app.mainNavigation")} data-over-video={overVideo}
-      data-md3-rail={navRail ? "true" : undefined}
       data-shrunk={effectiveShrunk ? "true" : undefined}
       data-swiping={swipeMoving ? "true" : undefined}
       data-home-nav-idle={idlePhase || undefined} inert={hidden || undefined} aria-hidden={hidden || undefined}
@@ -690,6 +682,8 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
       }}>
       <div ref={glassRef} className="hg-glass" data-dragging={dragState.active ? "true" : undefined}
         data-swiping={swipeMoving ? "true" : undefined}
+        aria-hidden={effectiveShrunk || undefined}
+        inert={effectiveShrunk || undefined}
         style={{ "--tab-count": Math.max(1, items.length) } as CSSProperties}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -705,7 +699,6 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
           const isHome = key === "home";
           return <Button key={key} className="ios-mobile-nav-item"
             data-preview={dragState.active && isHighlighted ? "true" : undefined}
-            data-md3-ripple-for={md3 ? "md3-nav-indicator" : undefined}
             aria-describedby={key === "profile" ? updateDescription : undefined}
             {...(isHome ? homeLongPress.bind : {})}
             onClick={(event) => {
@@ -729,8 +722,7 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
               setTab(key);
             }}
             aria-current={tab === key ? "page" : undefined}>
-            <i className="md3-nav-indicator relative inline-flex items-center justify-center not-italic"
-              data-md3-ripple={md3 ? "1" : undefined}>
+            <i className="relative inline-flex items-center justify-center not-italic">
               {key === "profile" ? (
                 <span className="relative inline-flex">
                   <Glyph size={iconSize} />
@@ -740,28 +732,50 @@ const TabBar = memo(function TabBar({ swipe, homeIdle, duoEdge = "bottom", navRa
                 <Glyph size={iconSize} />
               )}
             </i>
-            <span className="md3-nav-label">{label}</span>
+            <span>{label}</span>
           </Button>;
         })}
       </div>
     </div>
-    {shrinkEligible && <span className="ios-mobile-nav-spacer" aria-hidden="true" />}
-    {splitSearchTab && (
-      <Button
-        className="ios-mobile-search-orb"
-        aria-label={splitSearchTab.label}
-        aria-hidden={!effectiveShrunk || undefined}
-        tabIndex={effectiveShrunk ? 0 : -1}
-        onClick={() => {
-          triggerHaptic("tap");
-          setShrunk(false);
-          swipe.clearSuppress();
-          setTab("search");
-        }}
-      >
-        <ISearch size={20} />
-      </Button>
-    )}
+    {shrinkEligible && (() => {
+      const activeItem = items[index] ?? items[0];
+      const ActiveGlyph = activeItem?.Active ?? IHomeF;
+      return (
+        <div className="ios-mobile-shrunk-dock" aria-hidden={!effectiveShrunk || undefined}>
+          {activeItem && (
+            <Button
+              type="button"
+              className="ios-mobile-shrunk-orb"
+              aria-label={activeItem.label}
+              tabIndex={effectiveShrunk ? 0 : -1}
+              onClick={() => {
+                triggerHaptic("tick");
+                setShrunk(false);
+              }}
+            >
+              <ActiveGlyph size={21} />
+            </Button>
+          )}
+          {splitSearchTab && (
+            <Button
+              type="button"
+              className="ios-mobile-search-orb"
+              aria-label={splitSearchTab.label}
+              aria-hidden={!effectiveShrunk || undefined}
+              tabIndex={effectiveShrunk ? 0 : -1}
+              onClick={() => {
+                triggerHaptic("tap");
+                setShrunk(false);
+                swipe.clearSuppress();
+                setTab("search");
+              }}
+            >
+              <ISearch size={20} />
+            </Button>
+          )}
+        </div>
+      );
+    })()}
     {searchItem && (
       <Button className="ios-duo-search-orb" aria-label={searchItem.label} aria-current={tab === "search" ? "page" : undefined}
         onClick={() => {
@@ -793,8 +807,8 @@ const StackPage = memo(function StackPage(props: Parameters<typeof StackPageCont
   );
 });
 
-function StackPageContent({ page, onBack, wide, top, bottomInset, overlayOpen }: {
-  page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; overlayOpen: boolean;
+function StackPageContent({ page, onBack, wide, top, bottomInset, overlayOpen, isRootPage = false }: {
+  page: Page; onBack: () => void; wide: boolean; top: boolean; bottomInset: number; overlayOpen: boolean; isRootPage?: boolean;
 }) {
   const { capabilities, accountFeatures } = useSourceState();
   const unsupported = <Empty icon={<IGrid size={26} />} title={tr("app.currentSourceDoesNotSupportThis")} action={tr("common.back")} onAction={onBack} />;
@@ -811,7 +825,7 @@ function StackPageContent({ page, onBack, wide, top, bottomInset, overlayOpen }:
   if (page.kind === "settings") {
     // An already downloaded chunk still suspends on the first React.lazy render.
     const SettingsPage = WarmSettingsPage ?? LazySettingsPage;
-    return <SettingsPage onBack={onBack} wide={wide} initialSection={page.section} />;
+    return <SettingsPage onBack={isRootPage ? undefined : onBack} wide={wide} initialSection={page.section} />;
   }
   if (page.kind === "posts") return capabilities.posts ? <PostsPage onBack={onBack} wide={wide} /> : unsupported;
   if (page.kind === "post") return capabilities.posts ? <PostDetail id={page.id} onBack={onBack} active={top && !overlayOpen} /> : unsupported;
@@ -1449,7 +1463,7 @@ const MainTabs = memo(function MainTabs({ wide, pageActive, covered, bottomInset
     const bgClass = key === "home" ? "bg-black overflow-hidden" : "bg-bg overflow-hidden";
     const activeClass = key === "home" ? "" : "ios-tab-active";
     if (exiting) return `absolute inset-0 ${bgClass} ios-tab-pane-exiting pointer-events-none`.trim();
-    if (warm) return `absolute inset-0 ${activeClass} ${bgClass} ios-tab-pane-warm`.trim();
+    if (warm) return `absolute inset-0 ${bgClass} ios-tab-pane-warm`.trim();
     const suppressAnim = swipeVisual.suppressAnimTab === key || restoredTab === key || (wasCoveredRef.current && !covered);
     const swipeClass = swiping
       ? "ios-tab-pane-swiping"
@@ -1631,18 +1645,23 @@ const AppBody = memo(function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher 
   /* 全局键盘 */
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) {
-        if (e.key === "Escape") t.blur();
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) {
+        if (e.key === "Escape" && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) t.blur();
         return;
       }
       if (loginOpen) { if (e.key === "Escape") setLoginOpen(false); return; }
       if (e.key === "Escape") { if (runBack()) return; if (sourceOverlayOpen) { closeQuickOverlay(); return; } if (fs) { setFs(false); return; } if (getFullscreenElement()) { void exitDocumentFullscreen().catch(() => {}); return; } if (stack.length) pop(); return; }
-      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || e.isComposing) return;
+      if (sourceOverlayOpen || t?.closest?.('[role="dialog"], [role="menu"]')) return;
+      if (stack.length > 0) return;
       if (e.key === "/" && availableTabs.includes("search")) { e.preventDefault(); setTab("search", "root"); return; }
       if (["1", "2", "3", "4"].includes(e.key) && !e.repeat) {
         const next = availableTabs[Number(e.key) - 1];
-        if (next) setTab(next);
+        if (next) {
+          e.preventDefault();
+          setTab(next);
+        }
       }
     };
     window.addEventListener("keydown", fn);
@@ -1652,14 +1671,8 @@ const AppBody = memo(function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher 
   const pageActive = stack.length === 0 && !loginOpen && !sourceOverlayOpen;
   const duoSideNav = duo.active && duo.barEdge !== "bottom";
   const hideSeatedTabBar = (duo.pose === "inner-seated" || duo.splitMode === "seated") && tab === "home" && homeSeatedMounted;
-  const md3 = useAndroidMd3Enabled();
-  const androidNavRail = md3
-    && (duo.sizeClass === "medium" || duo.sizeClass === "expanded")
-    && duo.splitMode !== "seated"
-    && duo.pose !== "inner-seated"
-    && !duoSideNav;
   const showTabBar = !fs && !clean && !locked && stack.length === 0 && !hideSeatedTabBar;
-  const bottomInset = fs || clean || locked || duoSideNav || hideSeatedTabBar || androidNavRail ? 0 : (shortLandscape ? 56 : 78);
+  const bottomInset = fs || clean || locked || duoSideNav || hideSeatedTabBar ? 0 : (shortLandscape ? 56 : 78);
   const profileScope = activeBucket === "profile" && activeSource
     ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}` : null;
   useWarmRootTabs(pageActive && sourceStateStatus !== "loading", availableTabs);
@@ -1686,8 +1699,7 @@ const AppBody = memo(function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher 
           </div>
         )}
         <div
-          className="md3-rail-shell relative flex-1 min-h-0 overflow-hidden"
-          data-md3-rail={androidNavRail && showTabBar ? "true" : undefined}
+          className="relative flex-1 min-h-0 overflow-hidden"
           style={showDemoBanner || showMobileSourceStrip ? ({ "--sat": "0px" } as CSSProperties) : undefined}
         >
           <HomeNavIdleContext.Provider value={setHomeNavIdle}>
@@ -1700,7 +1712,7 @@ const AppBody = memo(function AppBody({ sourceOverlayOpen, onOpenSourceSwitcher 
             overlayOpen={loginOpen || sourceOverlayOpen} fs={fs} />
 
           {showTabBar &&
-            <TabBar swipe={tabSwipe} duoEdge={duo.active ? duo.barEdge : "bottom"} navRail={androidNavRail} homeIdle={pageActive && tab === "home" ? homeNavIdle : null} onOpenSourceSwitcher={onOpenSourceSwitcher} />}
+            <TabBar swipe={tabSwipe} duoEdge={duo.active ? duo.barEdge : "bottom"} homeIdle={pageActive && tab === "home" ? homeNavIdle : null} onOpenSourceSwitcher={onOpenSourceSwitcher} />}
         </div>
       </div>
     </div>
@@ -1926,7 +1938,7 @@ const ShellInner = memo(function ShellInner({ collapsed, theater, portraitDocked
                   revealPreviousOnEnter={isActiveBucket && !(isRailBucket && i === 0)}
                   className="absolute inset-0 bg-bg isolate" enterClass="win-page-in"
                   style={{ zIndex: isActiveBucket ? 30 + i : 20 }}>
-                  <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} overlayOpen={overlayOpen} />
+                  <StackPage page={p} onBack={pop} wide={wide} top={top} bottomInset={14} overlayOpen={overlayOpen} isRootPage={isRailBucket && i === 0} />
                 </LayerBox>
               );
             });
@@ -2056,6 +2068,7 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
         if (line.base) lineBySource = { [ctx.activeSource.id]: line.base };
       } catch { /* optional */ }
     }
+    const { exportSourceOrganizationMap } = await import("../shared/lan/merge");
     const payload: LanSyncPayload = {
       libraries: ctx.exportSourceLibraries(ids),
       contentPrefs: {
@@ -2142,7 +2155,7 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
         void pushGlobalLanSnapshot();
         void api.lanSessionStart({
           deviceName: null,
-          deviceKind: standardDeviceKind(),
+          deviceKind: isMobile ? "phone" : "desktop",
           edition: "standard",
           appVersion: APP_VERSION,
           discoverable: false,
@@ -2225,7 +2238,7 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
       if (isLanInterconnectForegroundActive()) return;
       const importedCount = Array.isArray(ev.imported) ? ev.imported.length : 0;
       if (importedCount > 0) {
-        notifyLanSourceChanged();
+        notifySourceChanged();
         lanCtxRef.current.refreshSourceState();
         lanCtxRef.current.toast(tr("lan.sourcesImported", importedCount), "ok", "lan-sources");
       }
@@ -2237,15 +2250,18 @@ const LanBackgroundSyncBridge = memo(function LanBackgroundSyncBridge({
       const installedIds = ctx.sourceState && ctx.sourceState !== "unsupported"
         ? ctx.sourceState.sources.map((s) => s.id)
         : undefined;
-      void applyStandardLanSyncPayload(ev.payload, {
-        installedSourceIds: installedIds,
-        activeSourceId: ctx.activeSource?.id ?? null,
-        accountScope: ctx.accountScope,
-        mergePeerLibraries: ctx.mergePeerLibraries,
-        setPreferHevc: ctx.setPreferHevc,
-      }).then((summary) => {
-        if (!disposed && summary) ctx.toast(summary, "ok", "lan-sync");
-      }).catch(() => {});
+      void import("../features/settings/lanBridge")
+        .then(({ applyStandardLanSyncPayload }) => applyStandardLanSyncPayload(ev.payload, {
+          installedSourceIds: installedIds,
+          activeSourceId: ctx.activeSource?.id ?? null,
+          accountScope: ctx.accountScope,
+          mergePeerLibraries: ctx.mergePeerLibraries,
+          setPreferHevc: ctx.setPreferHevc,
+        }))
+        .then((summary) => {
+          if (!disposed && summary) ctx.toast(summary, "ok", "lan-sync");
+        })
+        .catch(() => {});
     });
 
     register<SourceCookiesUpdatedEvent>("hg:source-cookies-updated", (ev) => {
@@ -2398,22 +2414,6 @@ const DesktopShortcutsHost = memo(function DesktopShortcutsHost({
   );
 });
 
-function useDelayedUnmount(open: boolean): boolean {
-  const [rendered, setRendered] = useState(open);
-  useEffect(() => {
-    if (open) {
-      setRendered(true);
-      return;
-    }
-    if (!rendered) return;
-    const reduced = typeof window !== "undefined"
-      && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 220);
-    return () => window.clearTimeout(timer);
-  }, [open, rendered]);
-  return open || rendered;
-}
-
 /* ============ 入口 ============ */
 const App = memo(function App() {
   useLocale();
@@ -2438,9 +2438,11 @@ const App = memo(function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [shortcutsVisited, setShortcutsVisited] = useState(false);
   const [lanOpen, setLanOpen] = useState(false);
+  const lanMounted = useDelayedUnmount(lanOpen);
   const [lanInitialTarget, setLanInitialTarget] = useState<string | null>(null);
   const [incomingHandoff, setIncomingHandoff] = useState<LanHandoffEvent | null>(null);
   const [pendingHandoffNav, setPendingHandoffNav] = useState<LanHandoffEvent | null>(null);
+  const pendingHandoffOriginSourceRef = useRef<string | undefined>(undefined);
   const [handoffBusy, setHandoffBusy] = useState(false);
   const sourceSwitcherOpen = sourceSwitchAvailable && quickOverlay === "source";
   const linePickerOpen = capabilities.lines && quickOverlay === "line";
@@ -2545,14 +2547,24 @@ const App = memo(function App() {
 
   useEffect(() => {
     if (!pendingHandoffNav) return undefined;
-    if (activeSource?.id !== pendingHandoffNav.payload.sourceId) return undefined;
-    const ev = pendingHandoffNav;
-    // Defer one macrotask so AppProvider's activeSource change effect clears the old stack first.
-    const timer = window.setTimeout(() => {
-      openHandoffPage(ev);
+    const targetSourceId = pendingHandoffNav.payload.sourceId;
+    if (activeSource?.id === targetSourceId) {
+      const ev = pendingHandoffNav;
+      // Defer one macrotask so AppProvider's activeSource change effect clears the old stack first.
+      const timer = window.setTimeout(() => {
+        openHandoffPage(ev);
+        setPendingHandoffNav(null);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+    if (activeSource?.id && activeSource.id !== pendingHandoffOriginSourceRef.current) {
       setPendingHandoffNav(null);
-    }, 0);
-    return () => window.clearTimeout(timer);
+      return undefined;
+    }
+    const expireTimer = window.setTimeout(() => {
+      setPendingHandoffNav(null);
+    }, 10_000);
+    return () => window.clearTimeout(expireTimer);
   }, [pendingHandoffNav, activeSource?.id, openHandoffPage]);
 
   const handlePlayHandoff = useCallback(async (ev: LanHandoffEvent) => {
@@ -2560,9 +2572,10 @@ const App = memo(function App() {
     setHandoffBusy(true);
     try {
       if (ev.payload.sourceId && ev.payload.sourceId !== activeSource?.id) {
+        pendingHandoffOriginSourceRef.current = activeSource?.id;
         setPendingHandoffNav(ev);
         await api.sourceActivate(ev.payload.sourceId);
-        notifyLanSourceChanged();
+        notifySourceChanged();
         refreshSourceState();
       } else {
         openHandoffPage(ev);
@@ -2780,7 +2793,7 @@ const App = memo(function App() {
         canHome={capabilities.home}
       />
       <LanBackgroundSyncBridge onIncomingHandoff={setIncomingHandoff} />
-      {lanOpen && (
+      {lanMounted && (
         <Suspense fallback={null}>
           <LanInterconnect
             open={lanOpen}

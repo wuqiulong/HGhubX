@@ -463,7 +463,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
         }
         drainPreviews();
       },
-      { root, rootMargin: "420px 0px", threshold: 0 },
+      { root, rootMargin: "760px 0px", threshold: 0 },
     );
     observerRef.current = observer;
     for (const key of remaining) {
@@ -539,16 +539,35 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     () => mergeCategoryEntries(declaredShortcuts, runtimeCategories, channels),
     [declaredShortcuts, runtimeCategories, channels],
   );
+  const prevPickedKeysRef = useRef<ReadonlyMap<string, ReadonlySet<string>> | undefined>(undefined);
   const hero = useMemo(() => {
     const byChannel = previews.scope === previewScope ? previews.byChannel : undefined;
-    return buildCrossChannelHero({
+    const res = buildCrossChannelHero({
       channels,
       getPreview: (id) => byChannel?.get(id),
       isChannelQueued: (id) => queuedPreviewsRef.current.has(id),
       paused,
       isBlocked: (video) => Boolean(blockReason(video.tags)),
+      prevPickedKeysByChannel: prevPickedKeysRef.current,
     });
+    prevPickedKeysRef.current = res.pickedKeysByChannel;
+    return res;
   }, [channels, previews, previewScope, paused, filterRevision, blockReason]);
+  const videoChannels = useMemo(
+    () => channels.filter((ch) => ch.kind === "video" || ch.kind === "feed"),
+    [channels],
+  );
+  const heroLoading = useMemo(() => {
+    if (!active || !videoChannels.length || paused || hero.slides.length >= MIN_HERO_SLIDES) return false;
+    const byChannel = previews.scope === previewScope ? previews.byChannel : undefined;
+    let anySettled = false;
+    for (const ch of videoChannels) {
+      const entry = byChannel?.get(ch.id);
+      if (entry?.loading === false) anySettled = true;
+      if (queuedPreviewsRef.current.has(ch.id) || entry?.loading) return true;
+    }
+    return !anySettled;
+  }, [active, videoChannels, paused, hero.slides.length, previews, previewScope]);
   const handleOpenHeroSlide = useCallback((slide: CategoryHeroSlide) => {
     push(buildCardOpenPage(slide.video, slide.channelVideos, slide.channelLabel || tr("category.discover")));
   }, [push]);
@@ -600,10 +619,11 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
       )}
 
       <div ref={scrollRef} className={`flex-1 scroll-y ${isMobile ? "pb-24" : "pb-8"} pt-1`} onScroll={handleCategoryScroll}>
-        {hero.slides.length >= MIN_HERO_SLIDES && (
+        {(hero.slides.length >= MIN_HERO_SLIDES || heroLoading) && (
           <CategoryHeroCarousel
             slides={hero.slides}
             showChannelLabel={hero.multiChannel}
+            loading={heroLoading}
             onOpenSlide={handleOpenHeroSlide}
           />
         )}
@@ -618,6 +638,9 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
                   onClick={() => push({ kind: "channel", cate: entry.id, name: entry.label })} />
               );
             })}
+            {mergedEntries.inlineCategories.length > 0 && (capabilities.catalog.topics || capabilities.catalog.tags || capabilities.catalog.authors) && (
+              <span className="ios-category-links-sep" aria-hidden="true" />
+            )}
             {capabilities.catalog.topics && (
               <CollectionLink icon={<ILayers size={15} />} title={tr("common.collections")}
                 onClick={() => push({ kind: "topics" })} />
@@ -1155,7 +1178,11 @@ export function ChannelPage({ cate, name, onBack, wide, sorts }: {
         </div>
         {hasServerSorts && (
           <div className="ios-subpage-inner ios-channel-tabs pb-3 flex items-center gap-1.5">
-            <div className="ios-channel-tab-strip-wrap relative flex-1 min-w-0 flex items-center">
+            <div
+              className="ios-channel-tab-strip-wrap relative flex-1 min-w-0 flex items-center"
+              data-fade-left={tabFade.left ? "true" : undefined}
+              data-fade-right={tabFade.right ? "true" : undefined}
+            >
               <div
                 ref={tabStripRef}
                 onScroll={scheduleTabFadeSync}

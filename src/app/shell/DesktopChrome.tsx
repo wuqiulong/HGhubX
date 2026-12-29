@@ -130,18 +130,18 @@ export const DesktopPinnedSources = memo(function DesktopPinnedSources() {
   const installed = sourceState && sourceState !== "unsupported" ? sourceState.sources : [];
   const items = useMemo(() => {
     if (installed.length <= 1) return [];
-    const pinned = installed.filter((src) => organizationEntry(organization, src.id).pinned && (src.active || !organizationEntry(organization, src.id).archived));
-    if (pinned.length > 0) return pinned.slice(0, 5);
+    const pinned = installed.filter((src) => !src.active && organizationEntry(organization, src.id).pinned && !organizationEntry(organization, src.id).archived);
+    if (pinned.length > 0) return pinned.slice(0, 4);
     if (installed.length > 2 && recentIds.length >= 2) {
       const byId = new Map(installed.map((src) => [src.id, src]));
       const out: typeof installed = [];
       for (const id of recentIds) {
         const src = byId.get(id);
-        if (!src || (!src.active && organizationEntry(organization, src.id).archived)) continue;
+        if (!src || src.active || organizationEntry(organization, src.id).archived) continue;
         out.push(src);
-        if (out.length >= 4) break;
+        if (out.length >= 3) break;
       }
-      if (out.length >= 2) return out;
+      if (out.length >= 1) return out;
     }
     return [];
   }, [installed, organization, recentIds]);
@@ -219,6 +219,7 @@ export const DesktopRail = memo(function DesktopRail({ collapsed, onOpenSourceSw
         {capabilities.search && (
           <Button
             data-tab="search"
+            aria-current={onTab("search") ? "page" : undefined}
             className={`win-search-launch ${onTab("search") ? "is-selected" : onOriginTab("search") ? "is-ancestor" : ""}`}
             onClick={() => setTab("search")}
             aria-label={tr("common.search")}
@@ -294,7 +295,7 @@ export const DesktopRail = memo(function DesktopRail({ collapsed, onOpenSourceSw
               <small>{capabilities.account ? (user ? tr("nav.profile") : tr("account.signInToHghubx")) : tr("nav.profile")}</small>
             </span>
           </Button>
-          <span className="win-sidebar-version">HGhubX for {platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"} {APP_VERSION}</span>
+          <span className="win-sidebar-version">HGhubX for {platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : platform === "harmony" ? "HarmonyOS" : "Windows"} {APP_VERSION}</span>
         </div>
       </div>
     </nav>
