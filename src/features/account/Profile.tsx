@@ -2384,20 +2384,20 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
         ) : !compactDesktop ? (
           capabilities.account ? (
             <Button onClick={() => setLoginOpen(true)}
-              className="ios-account-card shrink-0 w-full text-left flex items-center gap-3 !py-3 !px-3.5 pressable a-rise">
-              <Avatar size={40} icon={<IUser size={19} />} hue={220} ring />
+              className="ios-account-card shrink-0 w-full text-left flex items-center gap-3.5 !py-3.5 !px-4 pressable a-rise">
+              <Avatar size={isMobile ? 52 : 42} icon={<IUser size={isMobile ? 24 : 20} />} hue={220} ring />
               <div className="flex-1 min-w-0">
-                <div className="text-[15px] font-bold text-on truncate">{tr("account.notSignedIn")}</div>
+                <div className="text-[15.5px] font-bold text-on truncate">{tr("account.notSignedIn")}</div>
                 <div className="text-[12px] text-mut truncate">{tr("account.signInToViewAccountFavorites")}</div>
               </div>
               <span className="inline-flex items-center justify-center gap-0.5 rounded-full bg-primary text-on-primary text-[12.5px] font-semibold shrink-0 min-h-9 h-9 pl-3.5 pr-2.5">{tr("account.signIn2")}<IChevR size={14} />
               </span>
             </Button>
           ) : (
-            <Surface className="ios-account-card shrink-0 w-full text-left flex items-center gap-3 !py-3 !px-3.5 a-rise">
-              <Avatar size={40} icon={<IUser size={19} />} hue={220} ring />
+            <Surface className="ios-account-card shrink-0 w-full text-left flex items-center gap-3.5 !py-3.5 !px-4 a-rise">
+              <Avatar size={isMobile ? 52 : 42} icon={<IUser size={isMobile ? 24 : 20} />} hue={220} ring />
               <div className="flex-1 min-w-0">
-                <div className="text-[15px] font-bold text-on truncate">{tr("account.localLibrary")}</div>
+                <div className="text-[15.5px] font-bold text-on truncate">{tr("account.localLibrary")}</div>
                 <div className="text-[12px] text-mut truncate">{tr("account.currentSourceSupportsLocalFavoritesAnd")}</div>
               </div>
             </Surface>
@@ -2509,7 +2509,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
               </div>
             )}
             {tab === "fav" && !favoriteStateUnknown && (hasActiveFavItems || favSourceSelect) && (
-              <div className="mt-2.5 shrink-0 flex items-center gap-2">
+              <div className="mt-2.5 shrink-0 flex flex-wrap items-center gap-2">
                 {favSourceSelect}
                 {hasActiveFavItems && (
                   <LocalSearchInput
@@ -2519,7 +2519,7 @@ function ProfileContent({ wide, active }: { wide: boolean; active: boolean }) {
                     placeholder={tr("account.filterLoadedItemsPending")}
                     ariaLabel={tr("account.filterLoadedItems")}
                     clearLabel={tr("common.clearFilter")}
-                    className={favSourceSelect ? "flex-1 min-w-0" : undefined}
+                    className={favSourceSelect ? "flex-1 min-w-[180px] max-w-full" : undefined}
                     data-library-search=""
                   />
                 )}
