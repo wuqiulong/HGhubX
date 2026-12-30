@@ -6,6 +6,7 @@ import { formatI18nList, tr, trDynamic, useLocale } from "../shared/i18n";
 import { groupIdsOf, organizationEntry, sourceDisplayName } from "../shared/model/sourceOrganization";
 import { useSourceOrganization } from "../shared/model/useSourceOrganization";
 import { readRecentSourceIds, RECENT_SOURCES_CHANGED_EVENT, STORAGE_KEYS } from "../shared/storage/storage";
+import { IBroom, IFilm, IMinus, ISearch } from "../shared/ui/icons";
 import { TvCoverImg, useTvLanCookieSync } from "./ui";
 import { blockReason, useContentPreferences } from "../shared/model/contentPreferences";
 import { contentKey, type TvContent } from "./model";
@@ -41,6 +42,7 @@ const SearchKeyboard = memo(function SearchKeyboard({
         {KEYS.map(key => (
           <button
             key={key}
+            className={key >= "0" && key <= "9" ? "tv-key-number" : undefined}
             data-tv-focus={`search:key:${key}`}
             type="button"
             onClick={() => onAppend(key)}
@@ -51,10 +53,10 @@ const SearchKeyboard = memo(function SearchKeyboard({
       </div>
       <div className="tv-search-actions" data-tv-region="search-edit" data-tv-columns="2">
         <button data-tv-focus="search:delete" type="button" onClick={onDelete}>
-          {tr("common.delete")}
+          <IMinus />{tr("common.delete")}
         </button>
         <button data-tv-focus="search:clear" type="button" onClick={onClear}>
-          {tr("common.clearShort")}
+          <IBroom />{tr("common.clearShort")}
         </button>
       </div>
     </>
@@ -94,7 +96,7 @@ const SearchResultCard = memo(function SearchResultCard({
           sourceId={sourceId}
           loading="lazy"
           adaptive={item.kind !== "post"}
-          fallback={<span className="tv-neutral">{tr("tv.noCover")}</span>}
+          fallback={<span className="tv-neutral"><IFilm />{tr("tv.noCover")}</span>}
         />
         {sourceLabel && <span className="tv-card-source">{sourceLabel}</span>}
         {!!item.score && <span className="tv-score">{item.score.toFixed(1)}</span>}
@@ -523,9 +525,32 @@ export default memo(function SearchPage({ source, paused, allowVideos = true, al
       </header>
       <div className="tv-search-layout">
         <div className="tv-search-input">
-          <output className="tv-search-query" aria-live="polite" aria-label={tr("tv.currentSearch")}>
-            {query || tr("tv.pickLettersToSearch")}
-          </output>
+          <div
+            className="tv-search-query-wrap"
+            data-filled={Boolean(query)}
+            data-tv-region="search-input"
+            data-tv-columns="1"
+          >
+            <ISearch />
+            <input
+              type="search"
+              className="tv-search-query"
+              data-tv-focus="search:input"
+              aria-label={tr("tv.currentSearch")}
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={48}
+              value={query}
+              placeholder={tr("tv.pickLettersToSearch")}
+              onChange={(e) => setQuery(e.target.value.slice(0, 48))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  setTerm(query);
+                }
+              }}
+            />
+          </div>
           <p className="tv-search-hint">{multiMode ? tr("tv.crossSearchHint") : tr("tv.pinyinHint")}</p>
           <SearchKeyboard
             onAppend={handleAppendKey}
